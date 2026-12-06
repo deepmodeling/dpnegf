@@ -92,8 +92,9 @@ def _package_version(name):
 class BandGapCalculator:
     """Calculate a finite HOMO-LUMO gap or one-dimensional periodic gap.
 
-    Parameters follow the `cal_bandgap` task schema. The checkpoint identifies
-    the model and is loaded only when the H/S block cache cannot be used.
+    Parameters follow the `cal_bandgap` task schema. The checkpoint is loaded
+    on cache misses and for exact content verification after provenance
+    mismatches.
     """
 
     def __init__(
@@ -268,11 +269,11 @@ class BandGapCalculator:
         cache_dir = hs_path.parent / (hs_path.stem + "_spectra")
         return cache_dir / f"{identity}.npz"
 
-    def _spectrum_identity(self, kpoint, ranks, occupied):
+    def _spectrum_identity(self, kpoint, ranks, occupied, hs_cache_key=None):
         return _json_fingerprint({
             "cache_version": _CACHE_VERSION,
             "algorithm_version": _ALGORITHM_VERSION,
-            "hs_cache_key": self._hs_cache_key,
+            "hs_cache_key": self._hs_cache_key if hs_cache_key is None else hs_cache_key,
             "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
             "occupied_bands": int(occupied),
             "band_indices": list(map(int, ranks)),
@@ -358,6 +359,7 @@ class BandGapCalculator:
                 if metadata.get("cache_key") != cache_key or metadata.get("cache_version") != _CACHE_VERSION:
                     log.info("Ignoring H/S cache with mismatched structure, model, cutoff, or format fingerprint.")
                     return None
+                self._cache_legacy_keys = list(metadata.get("legacy_cache_keys", []))
                 h_blocks = {
                     key: np.array(archive[f"h_{i}"], copy=True)
                     for i, key in enumerate(metadata["h_keys"])
@@ -375,8 +377,33 @@ class BandGapCalculator:
             log.warning("Ignoring unreadable H/S cache %s: %s", cache_path, exc)
             return None
 
+    def _load_cached_block_candidate(self, cache_path):
+        """Read a provenance-mismatched cache for exact H/S comparison.
+
+        Args:
+            cache_path (pathlib.Path): Candidate H/S cache.
+
+        Returns:
+            tuple, optional: Cached provenance key, block data, and older
+            spectrum-cache aliases. No current provenance match is assumed.
+        """
+        if cache_path is None or not self.cache_options["use_saved"] or not cache_path.is_file():
+            return None
+        try:
+            with np.load(cache_path, allow_pickle=False) as archive:
+                metadata = json.loads(str(archive["metadata"].item()))
+            cached_key = metadata["cache_key"]
+            cached = self._load_cached_blocks(cache_path, cached_key)
+            if cached is None:
+                return None
+            return cached_key, cached, list(metadata.get("legacy_cache_keys", []))
+        except Exception as exc:
+            log.warning("Ignoring H/S comparison candidate %s: %s", cache_path, exc)
+            return None
+
     @staticmethod
-    def _write_cached_blocks(cache_path, cache_key, h_blocks, s_blocks, norbs, model_metadata):
+    def _write_cached_blocks(cache_path, cache_key, h_blocks, s_blocks, norbs, model_metadata,
+                             legacy_keys=()):
         if cache_path is None:
             return
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -391,6 +418,7 @@ class BandGapCalculator:
             "h_keys": h_keys,
             "s_keys": s_keys,
             "model_metadata": model_metadata,
+            "legacy_cache_keys": sorted(set(legacy_keys) - {cache_key}),
         }
         arrays = {f"h_{i}": np.asarray(h_blocks[key]) for i, key in enumerate(h_keys)}
         arrays.update({f"s_{i}": np.asarray(s_blocks[key]) for i, key in enumerate(s_keys)})
@@ -927,18 +955,57 @@ class BandGapCalculator:
         cache_path = self._cache_path()
         cache_key = self._cache_key(self._atoms, mode, axis, source_fingerprint)
         self._hs_cache_key = cache_key
+        self._legacy_hs_cache_keys = []
+        self._cache_legacy_keys = []
         cached = self._load_cached_blocks(cache_path, cache_key)
         cache_hit = cached is not None
+        content_hit = False
         if cache_hit:
             log.info("cal_bandgap: H/S cache hit (%s); skipping model build and inference.", cache_path)
             h_blocks, s_blocks, atom_norbs, model_metadata = cached
+            self._legacy_hs_cache_keys = [
+                key for key in self._cache_legacy_keys if key != cache_key
+            ]
+            cache_status = "hit"
         else:
+            candidate = self._load_cached_block_candidate(cache_path)
             log.info("cal_bandgap: running DeePTB inference once for the full structure.")
             h_blocks, s_blocks, atom_norbs, model_metadata = self._predict_blocks(self._atoms)
-            if self.cache_options["save"]:
-                self._write_cached_blocks(
-                    cache_path, cache_key, h_blocks, s_blocks, atom_norbs, model_metadata,
-                )
+            if candidate is not None:
+                from dpnegf.band.bandgap_cache import hs_blocks_exactly_equal
+
+                cached_key, cached_data, older_keys = candidate
+                cached_h, cached_s = cached_data[0], cached_data[1]
+                if hs_blocks_exactly_equal(h_blocks, s_blocks, cached_h, cached_s):
+                    content_hit = True
+                    aliases = list(dict.fromkeys([cached_key, *older_keys]))
+                    aliases = [key for key in aliases if key != cache_key]
+                    if self.cache_options["save"]:
+                        self._hs_cache_key = cache_key
+                        self._legacy_hs_cache_keys = aliases
+                        self._write_cached_blocks(
+                            cache_path, cache_key, h_blocks, s_blocks, atom_norbs, model_metadata,
+                            legacy_keys=aliases,
+                        )
+                    else:
+                        self._hs_cache_key = cached_key
+                        self._legacy_hs_cache_keys = [
+                            key for key in older_keys if key != cached_key
+                        ]
+                    log.info(
+                        "cal_bandgap: inferred H/S exactly matches cached blocks; "
+                        "reusing compatible spectra despite the provenance mismatch.",
+                    )
+            if content_hit:
+                cache_status = "content_verified"
+            else:
+                cache_status = "miss"
+                self._hs_cache_key = cache_key
+                self._legacy_hs_cache_keys = []
+                if self.cache_options["save"]:
+                    self._write_cached_blocks(
+                        cache_path, cache_key, h_blocks, s_blocks, atom_norbs, model_metadata,
+                    )
 
         self._evaluations = {}
         occupied, ranks, solve = self._make_solver(
@@ -949,7 +1016,7 @@ class BandGapCalculator:
             sum(atom_norbs), self._electron_count, occupied, ranks[0], ranks[-1], self._resolved_method,
         )
         solver_names = set()
-        spectrum_cache_counts = {"hits": 0, "misses": 0}
+        spectrum_cache_counts = {"hits": 0, "misses": 0, "migrations": 0}
 
         def evaluate(coordinate, source="bandgap"):
             coordinate = float(coordinate)
@@ -967,6 +1034,18 @@ class BandGapCalculator:
                 identity = self._spectrum_identity(kpoint, ranks, occupied)
                 spectrum_path = self._spectrum_cache_path(identity)
                 cached_spectrum = self._load_cached_spectrum(spectrum_path, identity, ranks)
+                migrated = False
+                if cached_spectrum is None:
+                    for legacy_key in self._legacy_hs_cache_keys:
+                        legacy_identity = self._spectrum_identity(
+                            kpoint, ranks, occupied, hs_cache_key=legacy_key,
+                        )
+                        legacy_path = self._spectrum_cache_path(legacy_identity)
+                        cached_spectrum = self._load_cached_spectrum(legacy_path, legacy_identity, ranks)
+                        if cached_spectrum is not None:
+                            migrated = True
+                            spectrum_cache_counts["migrations"] += 1
+                            break
                 if cached_spectrum is None:
                     shift_hint = None
                     if self._resolved_method == "shift-invert" and self._evaluations:
@@ -979,12 +1058,13 @@ class BandGapCalculator:
                         )
                     spectrum, allowance, solver_name, probes = solve(kpoint, shift_hint=shift_hint)
                     spectrum_cache_counts["misses"] += 1
-                    self._save_cached_spectrum(
-                        spectrum_path, identity, spectrum, ranks, allowance, solver_name, probes,
-                    )
                 else:
                     spectrum, allowance, solver_name, probes = cached_spectrum
                     spectrum_cache_counts["hits"] += 1
+                if cached_spectrum is None or migrated:
+                    self._save_cached_spectrum(
+                        spectrum_path, identity, spectrum, ranks, allowance, solver_name, probes,
+                    )
                 self._evaluations[key] = {
                     "spectrum": spectrum, "allowance": float(allowance),
                     "solver": solver_name, "inertia_probes": int(probes),
@@ -1099,10 +1179,19 @@ class BandGapCalculator:
             ],
             "cache": {
                 "hit": bool(cache_hit), "path": str(cache_path) if cache_path else None,
-                "hs_fingerprint": cache_key,
+                "status": cache_status,
+                "content_hit": bool(content_hit),
+                "inference_performed": not bool(cache_hit),
+                "hs_fingerprint": self._hs_cache_key,
+                "computed_hs_fingerprint": cache_key,
+                "legacy_hs_fingerprints": list(self._legacy_hs_cache_keys),
+                "migrated_from_hs_fingerprint": (
+                    self._legacy_hs_cache_keys[0] if content_hit and self._legacy_hs_cache_keys else None
+                ),
                 "source_fingerprint": source_fingerprint,
                 "spectrum_hits": int(spectrum_cache_counts["hits"]),
                 "spectrum_misses": int(spectrum_cache_counts["misses"]),
+                "spectrum_migrations": int(spectrum_cache_counts["migrations"]),
             },
             "warnings": [
                 "k-grid stability is not a mathematical proof of a global Brillouin-zone extremum."

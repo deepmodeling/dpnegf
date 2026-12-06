@@ -121,6 +121,39 @@ def load_hs_blocks(cache_path, expected_key=None):
     return h_blocks, s_blocks, norbs, model_metadata
 
 
+def hs_blocks_exactly_equal(current_h, current_s, cached_h, cached_s):
+    """Compare two real-space H/S block collections without tolerances.
+
+    Args:
+        current_h (dict): Newly inferred Hamiltonian blocks.
+        current_s (dict, optional): Newly inferred overlap blocks.
+        cached_h (dict): Cached Hamiltonian blocks.
+        cached_s (dict, optional): Cached overlap blocks.
+
+    Returns:
+        bool: Whether block keys, shapes, dtypes, and all H/S values are exactly
+        identical. Missing overlap blocks must match on both sides.
+    """
+    if (current_s is None) != (cached_s is None):
+        return False
+
+    def compare_blocks(first, second):
+        if first is None or second is None:
+            return first is second
+        if set(first) != set(second):
+            return False
+        for key in first:
+            left = np.asarray(first[key])
+            right = np.asarray(second[key])
+            if left.shape != right.shape or left.dtype != right.dtype:
+                return False
+            if not np.array_equal(left, right):
+                return False
+        return True
+
+    return compare_blocks(current_h, cached_h) and compare_blocks(current_s, cached_s)
+
+
 def _spectrum_identity(kpoint, ranks, occupied, hs_cache_key, solver_options) -> str:
     return _json_fingerprint({
         "cache_version": _CACHE_VERSION,
@@ -407,6 +440,7 @@ class BandGapEvaluationSession:
         self.occupied = int(bandgap_result["occupied_bands"])
         self.ranks = [int(rank) for rank in bandgap_result["band_indices"]]
         self.hs_cache_key = bandgap_result["cache"]["hs_fingerprint"]
+        self.legacy_hs_cache_keys = list(bandgap_result["cache"].get("legacy_hs_fingerprints", []))
         self.solver_options = dict(task_options.get("solver_options") or {})
         for key, value in {
             "method": "auto", "backend": "superlu", "dense_limit": 1000,
@@ -424,7 +458,7 @@ class BandGapEvaluationSession:
         if self.method == "auto":
             self.method = "dense" if self.dimension <= int(self.solver_options["dense_limit"]) else "inertia"
         self._evaluations = {}
-        self.cache_counts = {"hits": 0, "misses": 0}
+        self.cache_counts = {"hits": 0, "misses": 0, "migrations": 0}
 
     @classmethod
     def from_inspection(cls, inspection):
@@ -446,9 +480,11 @@ class BandGapEvaluationSession:
             inspection.hs_cache_path, inspection.spectrum_cache_dir,
         )
 
-    def _cache_path(self, kpoint):
+    def _cache_path(self, kpoint, hs_cache_key=None):
         identity = _spectrum_identity(
-            kpoint, self.ranks, self.occupied, self.hs_cache_key, self.solver_options,
+            kpoint, self.ranks, self.occupied,
+            self.hs_cache_key if hs_cache_key is None else hs_cache_key,
+            self.solver_options,
         )
         return self.spectrum_cache_dir / f"{identity}.npz", identity
 
@@ -496,6 +532,15 @@ class BandGapEvaluationSession:
             kpoint[self.axis] = key
             path, identity = self._cache_path(kpoint)
             cached = _load_cached_spectrum(path, identity, self.ranks) if self.cache_options["use_saved"] else None
+            migrated = False
+            if cached is None and self.cache_options["use_saved"]:
+                for legacy_key in self.legacy_hs_cache_keys:
+                    legacy_path, legacy_identity = self._cache_path(kpoint, hs_cache_key=legacy_key)
+                    cached = _load_cached_spectrum(legacy_path, legacy_identity, self.ranks)
+                    if cached is not None:
+                        migrated = True
+                        self.cache_counts["migrations"] += 1
+                        break
             if cached is None:
                 shift_hint = None
                 if self.method == "shift-invert" and self._evaluations:
@@ -506,11 +551,11 @@ class BandGapEvaluationSession:
                     )
                 spectrum, allowance, solver, probes = self._solve(kpoint, shift_hint=shift_hint)
                 self.cache_counts["misses"] += 1
-                if self.cache_options["save"]:
-                    _save_cached_spectrum(path, identity, spectrum, self.ranks, allowance, solver, probes)
             else:
                 spectrum, allowance, solver, probes = cached
                 self.cache_counts["hits"] += 1
+            if self.cache_options["save"] and (cached is None or migrated):
+                _save_cached_spectrum(path, identity, spectrum, self.ranks, allowance, solver, probes)
             self._evaluations[key] = {
                 "kpoint": kpoint,
                 "spectrum": spectrum,
