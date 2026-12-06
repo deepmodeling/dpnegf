@@ -32,7 +32,15 @@
       "all_bands": false,
       "plot": true,
       "plot_nk": 0,
-      "plot_window": null
+      "plot_window": null,
+      "effective_mass": true
+    },
+    "effective_mass_options": {
+      "relative_tol": 0.05,
+      "absolute_tol": 0.01,
+      "position_tol": 1e-05,
+      "initial_half_width": null,
+      "max_refinements": 4
     },
     "cache_options": {
       "use_saved": true,
