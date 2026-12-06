@@ -17,12 +17,23 @@ import logging
 import math
 import os
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 import numpy as np
-from scipy import linalg, sparse
+from scipy import sparse
 from scipy.optimize import minimize_scalar
-from scipy.sparse.linalg import ArpackNoConvergence, eigsh, splu
+
+from dpnegf.band.spectrum import (
+    _bisect_rank_intervals,
+    _checked_superlu_negative_count,
+    _inertia_count_below,
+    _real_symmetric_for_lu,
+    _solve_dense,
+    _solve_inertia,
+    _solve_shift_invert,
+    assemble_sparse_blocks,
+    check_hermitian,
+)
 
 log = logging.getLogger(__name__)
 
@@ -78,395 +89,6 @@ def _package_version(name):
         return "unknown"
 
 
-def _real_symmetric_for_lu(matrix: sparse.spmatrix) -> Tuple[sparse.csc_matrix, int]:
-    """Return a real symmetric matrix suitable for the checked SuperLU path.
-
-    Complex Hermitian matrices are represented by their standard realification;
-    every eigenvalue is duplicated, so the returned divisor is two.
-    """
-    matrix = sparse.csc_matrix(matrix)
-    scale = max(1.0, float(np.max(np.abs(matrix.data))) if matrix.nnz else 0.0)
-    if np.iscomplexobj(matrix.data) and matrix.nnz:
-        imag_max = float(np.max(np.abs(matrix.data.imag)))
-        if imag_max <= 1e-14 * scale:
-            return sparse.csc_matrix(matrix.real), 1
-        real = sparse.csc_matrix(matrix.real)
-        imag = sparse.csc_matrix(matrix.imag)
-        return sparse.bmat([[real, -imag], [imag, real]], format="csc"), 2
-    return sparse.csc_matrix(matrix.real), 1
-
-
-def _checked_superlu_negative_count(matrix: sparse.spmatrix) -> int:
-    """Count negative eigenvalues only when SuperLU behaves as symmetric LDL."""
-    matrix, divisor = _real_symmetric_for_lu(matrix)
-    matrix = matrix.tocsc(copy=True)
-    matrix.sum_duplicates()
-    matrix.eliminate_zeros()
-    matrix.data = np.ascontiguousarray(matrix.data)
-    matrix.indices = np.ascontiguousarray(matrix.indices)
-    matrix.indptr = np.ascontiguousarray(matrix.indptr)
-    if matrix.shape[0] != matrix.shape[1] or matrix.shape[0] == 0:
-        raise ValueError("Inertia count requires a nonempty square matrix.")
-
-    scale = max(1.0, float(np.max(np.abs(matrix.data))) if matrix.nnz else 0.0)
-    asymmetry = matrix - matrix.T
-    if asymmetry.nnz and float(np.max(np.abs(asymmetry.data))) > 1e-9 * scale:
-        raise ValueError("Inertia count received a matrix that is not symmetric.")
-    if asymmetry.nnz:
-        matrix = (0.5 * (matrix + matrix.T)).tocsc()
-        matrix.data = np.ascontiguousarray(matrix.data)
-        matrix.indices = np.ascontiguousarray(matrix.indices)
-        matrix.indptr = np.ascontiguousarray(matrix.indptr)
-
-    try:
-        factor = splu(
-            matrix,
-            permc_spec="MMD_AT_PLUS_A",
-            diag_pivot_thresh=0.0,
-            options={"SymmetricMode": True, "Equil": False},
-        )
-    except Exception as exc:
-        raise RuntimeError(f"SuperLU could not factor the Hermitian matrix reliably: {exc}") from exc
-
-    if not np.array_equal(factor.perm_r, factor.perm_c):
-        raise RuntimeError("SuperLU used different row/column permutations; inertia is not reliable.")
-
-    diagonal = np.asarray(factor.U.diagonal())
-    d_scale = max(1.0, float(np.max(np.abs(diagonal))) if diagonal.size else 0.0)
-    if np.iscomplexobj(diagonal) and float(np.max(np.abs(diagonal.imag))) > 1e-8 * d_scale:
-        raise RuntimeError("SuperLU produced a materially complex diagonal; inertia is not reliable.")
-    diagonal = diagonal.real
-    if not diagonal.size or float(np.min(np.abs(diagonal))) < 1e-12 * scale:
-        raise RuntimeError("SuperLU encountered a near-zero pivot; inertia is not reliable.")
-
-    l_factor = factor.L.tocsc()
-    u_factor = factor.U.tocsc()
-    ldl_residual = u_factor - sparse.diags(diagonal, format="csc") @ l_factor.T
-    ldl_max = float(np.max(np.abs(ldl_residual.data))) if ldl_residual.nnz else 0.0
-    u_scale = max(1.0, float(np.max(np.abs(u_factor.data))) if u_factor.nnz else 0.0)
-    if ldl_max > 1e-8 * u_scale:
-        raise RuntimeError("SuperLU factors do not satisfy the checked LDL structure.")
-    if u_scale > 1e8 * scale:
-        raise RuntimeError("SuperLU factor growth is too large for a reliable inertia count.")
-
-    n = matrix.shape[0]
-    indices = np.arange(n, dtype=np.float64)
-    rhs = np.column_stack((1.0 + (indices % 7) / 7.0, np.where(indices % 2, -1.0, 1.0)))
-    solution = factor.solve(rhs)
-    residual = matrix @ solution - rhs
-    a_inf = float(np.max(np.asarray(np.abs(matrix).sum(axis=1))))
-    x_inf = float(np.max(np.abs(solution)))
-    b_inf = float(np.max(np.abs(rhs)))
-    residual_inf = float(np.max(np.abs(residual)))
-    backward_error = residual_inf / max(a_inf * x_inf + b_inf, np.finfo(float).tiny)
-    if not math.isfinite(backward_error) or backward_error > 1e-9:
-        raise RuntimeError(f"SuperLU backward error {backward_error:.3e} exceeds 1e-9.")
-
-    negative = int(np.count_nonzero(diagonal < 0))
-    if divisor == 2:
-        if negative % 2:
-            raise RuntimeError("Complex-Hermitian realification returned an unpaired inertia count.")
-        negative //= 2
-    return negative
-
-
-def _inertia_count_below(hamiltonian, overlap, energy: float) -> int:
-    shifted = hamiltonian - float(energy) * overlap
-    return _checked_superlu_negative_count(shifted)
-
-
-def _bisect_rank_intervals(hamiltonian, overlap, ranks, energy_bounds, edge_tol):
-    """Locate several one-based eigenvalue ranks with shared inertia probes."""
-    ranks = sorted(set(int(rank) for rank in ranks))
-    n = hamiltonian.shape[0]
-    if not ranks or ranks[0] < 1 or ranks[-1] > n:
-        raise ValueError("Requested band rank is outside the model spectrum.")
-    counts = {}
-
-    def count(energy):
-        key = float(energy)
-        if key not in counts:
-            counts[key] = _inertia_count_below(hamiltonian, overlap, key)
-        return counts[key]
-
-    lo, hi = map(float, energy_bounds)
-    for _ in range(32):
-        try:
-            count_lo, count_hi = count(lo), count(hi)
-        except (RuntimeError, ValueError):
-            width = hi - lo
-            lo -= width * 0.013
-            hi += width * 0.017
-            continue
-        if count_lo < ranks[0] and count_hi >= ranks[-1]:
-            break
-        width = hi - lo
-        if count_lo >= ranks[0]:
-            lo -= width
-        if count_hi < ranks[-1]:
-            hi += width
-    else:
-        raise RuntimeError("Could not bracket requested bands by expanding energy_bounds.")
-
-    intervals = {}
-
-    def bisect(left, right, pending, depth=0):
-        if not pending:
-            return
-        if right - left <= edge_tol:
-            for rank in pending:
-                intervals[rank] = (0.5 * (left + right), 0.5 * (right - left))
-            return
-        if depth > 128:
-            raise RuntimeError("Inertia bisection exceeded 128 levels.")
-        width = right - left
-        probe = None
-        below = None
-        last_error = None
-        for fraction in (0.5, 0.493, 0.517, 0.461, 0.539):
-            candidate = left + fraction * width
-            try:
-                candidate_count = count(candidate)
-            except (RuntimeError, ValueError) as exc:
-                last_error = exc
-                continue
-            if left < candidate < right:
-                probe, below = candidate, candidate_count
-                break
-        if probe is None:
-            raise RuntimeError(f"All inertia probes failed inside [{left}, {right}].") from last_error
-        lower_ranks = [rank for rank in pending if rank <= below]
-        upper_ranks = [rank for rank in pending if rank > below]
-        bisect(left, probe, lower_ranks, depth + 1)
-        bisect(probe, right, upper_ranks, depth + 1)
-
-    bisect(lo, hi, ranks)
-    return intervals, len(counts)
-
-
-def _solve_dense(hamiltonian, overlap, ranks):
-    if not ranks:
-        return {}, 0.0
-    first, last = min(ranks) - 1, max(ranks) - 1
-    try:
-        values = linalg.eigh(
-            hamiltonian.toarray(), overlap.toarray(),
-            eigvals_only=True, subset_by_index=[first, last], driver="gvx",
-            check_finite=False,
-        )
-    except linalg.LinAlgError as exc:
-        raise ValueError(f"Dense generalized eigensolver failed; H/S may be non-Hermitian or S not positive definite: {exc}") from exc
-    selected = {rank: float(values[rank - min(ranks)]) for rank in ranks}
-    return {rank: (value, 0.0) for rank, value in selected.items()}, 0.0
-
-
-def _solve_inertia(hamiltonian, overlap, ranks, solver_options):
-    try:
-        negative = _checked_superlu_negative_count(overlap)
-    except Exception as exc:
-        raise ValueError(f"Could not verify overlap positive definiteness with SuperLU: {exc}") from exc
-    if negative:
-        raise ValueError(f"Overlap matrix is not positive definite ({negative} negative modes).")
-    intervals, probes = _bisect_rank_intervals(
-        hamiltonian, overlap, ranks,
-        solver_options["energy_bounds"], solver_options["edge_tol"],
-    )
-    return intervals, max((item[1] for item in intervals.values()), default=0.0), probes
-
-
-def _solve_shift_invert(hamiltonian, overlap, ranks, solver_options, shift_hint=None):
-    """Solve requested bands near a shift and verify their global band indices.
-
-    The shift comes from a warm start at a neighbouring k point, the user
-    hint, or a coarse inertia bracket of the middle requested ranks.  The
-    Ritz window is accepted only when inertia counts on both sides show that
-    it contains exactly the returned levels and covers the requested ranks;
-    otherwise the window is enlarged or the shift is moved.
-    """
-    n = hamiltonian.shape[0]
-    if n <= 2:
-        values, allowance = _solve_dense(hamiltonian, overlap, ranks)
-        return values, allowance, 0, "dense-fallback"
-
-    probes = 0
-    try:
-        negative = _checked_superlu_negative_count(overlap)
-        probes += 1
-    except Exception as exc:
-        raise ValueError(f"Could not verify overlap positive definiteness with SuperLU: {exc}") from exc
-    if negative:
-        raise ValueError(f"Overlap matrix is not positive definite ({negative} negative modes).")
-
-    base_shift = shift_hint
-    if base_shift is None:
-        base_shift = solver_options["energy_shift"]
-    if base_shift is None:
-        # No hint at all (first solved k point): bracket the middle requested
-        # ranks with a coarse shared bisection.  This only seeds sigma; the
-        # verified Ritz window below determines the returned values.
-        middle = (ranks[(len(ranks) - 1) // 2], ranks[len(ranks) // 2])
-        try:
-            reference, used = _bisect_rank_intervals(
-                hamiltonian, overlap, middle, solver_options["energy_bounds"], 0.05,
-            )
-            probes += used
-            base_shift = 0.5 * sum(reference[rank][0] for rank in middle)
-        except RuntimeError:
-            base_shift = 0.5 * sum(map(float, solver_options["energy_bounds"]))
-    base_shift = float(base_shift)
-
-    shifts = [base_shift]
-    for step in range(6):
-        for sign in (1.0, -1.0):
-            candidate = base_shift + sign * 1e-3 * 3.0**step
-            if all(abs(candidate - seen) > 1e-9 * max(1.0, abs(candidate)) for seen in shifts):
-                shifts.append(candidate)
-    user_hint = solver_options["energy_shift"]
-    if user_hint is not None:
-        user_hint = float(user_hint)
-        if all(abs(user_hint - seen) > 1e-9 * max(1.0, abs(user_hint)) for seen in shifts):
-            shifts.append(user_hint)
-
-    max_eigs = n - 2  # complex Hermitian eigsh delegates to eigs, which needs k < N - 1.
-    initial_eigs = min(max_eigs, max(len(ranks) + 4, 8))
-    last_error = None
-    for shift in shifts:
-        n_eigs = initial_eigs
-        current_shift = shift
-        shift_adjustments = 0
-        last_direction = 0
-        step_scale = 1.0
-        while True:
-            try:
-                values, vectors = eigsh(
-                    hamiltonian, k=n_eigs, M=overlap, sigma=current_shift, which="LM",
-                    tol=1e-10, maxiter=max(1000, 20 * n),
-                )
-            except ArpackNoConvergence:
-                last_error = RuntimeError(f"ARPACK did not converge near shift {current_shift:g} eV.")
-                if n_eigs >= max_eigs:
-                    break
-                n_eigs = min(max_eigs, max(n_eigs + 4, n_eigs * 2))
-                continue
-            except (RuntimeError, linalg.LinAlgError) as exc:
-                # A singular or unfactorable shifted matrix is fixed by moving sigma.
-                last_error = RuntimeError(f"Shift-invert factorization failed near shift {current_shift:g} eV: {exc}")
-                break
-            order = np.argsort(values)
-            values, vectors = np.asarray(values[order]), np.asarray(vectors[:, order])
-
-            # Rayleigh-Ritz removes loss of S-orthogonality from the ARPACK subspace.
-            projected_h = vectors.conj().T @ (hamiltonian @ vectors)
-            projected_s = vectors.conj().T @ (overlap @ vectors)
-            try:
-                ritz, rotation = linalg.eigh(projected_h, projected_s, check_finite=False)
-            except linalg.LinAlgError as exc:
-                last_error = RuntimeError(f"Rayleigh-Ritz projection failed near shift {current_shift:g} eV: {exc}")
-                break
-            coefficients = vectors @ rotation
-            hc = hamiltonian @ coefficients
-            sc = overlap @ coefficients
-            residual_vectors = hc - sc * ritz[np.newaxis, :]
-            denominator = np.linalg.norm(hc, axis=0) + np.abs(ritz) * np.linalg.norm(sc, axis=0)
-            residuals = np.linalg.norm(residual_vectors, axis=0) / np.maximum(denominator, np.finfo(float).tiny)
-            orthogonality = coefficients.conj().T @ sc - np.eye(len(ritz))
-            orth_error = float(np.max(np.abs(orthogonality)))
-            if float(np.max(residuals)) > 1e-8 or orth_error > 1e-7:
-                last_error = RuntimeError(
-                    "Shift-invert Ritz checks failed: max residual="
-                    f"{np.max(residuals):.3e}, S-orthogonality error={orth_error:.3e}."
-                )
-                break
-
-            margin = max(1e-6, float(np.max(np.abs(ritz))) * 1e-9)
-            action = "fail"
-            for _ in range(12):
-                try:
-                    low_count = _inertia_count_below(hamiltonian, overlap, float(ritz[0] - margin))
-                    high_count = _inertia_count_below(hamiltonian, overlap, float(ritz[-1] + margin))
-                    probes += 2
-                except (RuntimeError, ValueError) as exc:
-                    last_error = exc
-                    margin *= 3
-                    continue
-                window_levels = high_count - low_count
-                if (
-                    window_levels == len(ritz)
-                    and low_count < min(ranks)
-                    and high_count >= max(ranks)
-                ):
-                    action = "complete"
-                    break
-                if window_levels > len(ritz):
-                    # The window is missing levels; grow the Ritz window.
-                    action = "enlarge"
-                    break
-                if window_levels == len(ritz):
-                    # Complete but misaligned window; reposition sigma instead.
-                    action = "adjust"
-                    break
-                margin *= 3
-            if action == "complete":
-                results = {}
-                for rank in ranks:
-                    index = rank - low_count - 1
-                    if not 0 <= index < len(ritz):
-                        action = "fail"
-                        break
-                    allowance = max(1e-8, float(residuals[index]) * max(1.0, abs(float(ritz[index]))))
-                    results[rank] = (float(ritz[index]), allowance)
-                if action == "complete":
-                    return results, max(v[1] for v in results.values()), probes, "shift-invert"
-            if action == "adjust":
-                if shift_adjustments >= 8:
-                    last_error = RuntimeError(
-                        "Shift-invert could not align a complete Ritz window onto the requested band indices."
-                    )
-                    break
-                # Move sigma by the counted band-index offset, estimated with
-                # the mean level spacing of the current window; reverse
-                # directions halve the step to avoid oscillation.
-                spacing = max(
-                    (float(ritz[-1]) - float(ritz[0])) / max(1, len(ritz) - 1),
-                    1e-12,
-                )
-                window_center = 0.5 * (low_count + 1 + high_count)
-                target_center = 0.5 * (min(ranks) + max(ranks))
-                offset = (target_center - window_center) * spacing
-                direction = 1 if offset > 0 else -1
-                if direction == -last_direction:
-                    step_scale *= 0.5
-                last_direction = direction
-                current_shift += offset * step_scale
-                shift_adjustments += 1
-                continue
-            if action == "enlarge":
-                last_error = RuntimeError(
-                    "Shift-invert spectrum was incomplete or did not cover the requested global band indices."
-                )
-            if n_eigs >= max_eigs:
-                break
-            n_eigs = min(max_eigs, max(n_eigs + 4, n_eigs * 2))
-
-    if n <= solver_options["dense_limit"]:
-        dense_values, dense_allowance = _solve_dense(hamiltonian, overlap, ranks)
-        return dense_values, dense_allowance, probes, "dense-fallback"
-    # A single Arnoldi run cannot resolve both copies of an exactly degenerate
-    # eigenvalue: the returned subspace is then rank deficient and the Ritz
-    # checks above reject every shift.  The checked inertia solver counts
-    # degenerate levels correctly by construction.
-    log.warning(
-        "Shift-invert failed (%s); falling back to the checked inertia solver for this k point.",
-        last_error,
-    )
-    intervals, extra = _bisect_rank_intervals(
-        hamiltonian, overlap, ranks, solver_options["energy_bounds"], solver_options["edge_tol"],
-    )
-    probes += extra
-    allowance = max((item[1] for item in intervals.values()), default=0.0)
-    return intervals, allowance, probes, "inertia-fallback"
-
-
 class BandGapCalculator:
     """Calculate a finite HOMO-LUMO gap or one-dimensional periodic gap.
 
@@ -519,6 +141,7 @@ class BandGapCalculator:
         self.solver_options = dict(self.task_options.get("solver_options") or {})
         self.k_options = dict(self.task_options.get("k_options") or {})
         self.output_options = dict(self.task_options.get("output_options") or {})
+        self.effective_mass_options = dict(self.task_options.get("effective_mass_options") or {})
         self.cache_options = dict(self.task_options.get("cache_options") or {})
         self._set_defaults()
 
@@ -536,8 +159,13 @@ class BandGapCalculator:
         for key, value in {"initial_nk": 9, "min_nk": 17, "max_nk": 65, "gap_tol": 0.01, "local_refine": False}.items():
             self.k_options.setdefault(key, value)
         for key, value in {"bands_per_side": 4, "all_bands": False, "plot": True,
-                           "plot_nk": 0, "plot_window": None}.items():
+                           "plot_nk": 0, "plot_window": None, "effective_mass": False}.items():
             self.output_options.setdefault(key, value)
+        for key, value in {
+            "relative_tol": 0.05, "absolute_tol": 0.01, "position_tol": 1e-5,
+            "initial_half_width": None, "max_refinements": 4,
+        }.items():
+            self.effective_mass_options.setdefault(key, value)
         self.cache_options.setdefault("use_saved", True)
         self.cache_options.setdefault("save", True)
         self.cache_options.setdefault("path", None)
@@ -967,47 +595,7 @@ class BandGapCalculator:
 
     @staticmethod
     def _assemble_sparse_blocks(blocks, atom_norbs, kpoint):
-        """Sparse Bloch assembly for spectra too large for dense HR2HK output."""
-        offsets = np.concatenate(([0], np.cumsum(atom_norbs))).astype(np.int64)
-        dimension = int(offsets[-1])
-        rows, columns, values = [], [], []
-        for key, block in blocks.items():
-            parts = list(map(int, key.split("_")))
-            atom_i, atom_j, shift = parts[0], parts[1], np.asarray(parts[2:5], dtype=float)
-            if not (0 <= atom_i < len(atom_norbs) and 0 <= atom_j < len(atom_norbs)):
-                raise ValueError(f"Invalid atom index in DeePTB real-space block {key}.")
-            block = np.asarray(block)
-            if block.shape != (atom_norbs[atom_i], atom_norbs[atom_j]):
-                raise ValueError(f"Unexpected orbital block shape {block.shape} for {key}.")
-            row = offsets[atom_i] + np.arange(atom_norbs[atom_i])
-            col = offsets[atom_j] + np.arange(atom_norbs[atom_j])
-            rr, cc = np.meshgrid(row, col, indexing="ij")
-            phase = np.exp(-2j * np.pi * float(np.dot(kpoint, shift)))
-            if atom_i == atom_j and not np.any(shift):
-                # feature_to_block materializes the complete onsite block, but
-                # its same-shell entries carry ~1e-8 float asymmetry.  HR2HK
-                # hermitianizes it (upper-triangle storage completed by
-                # block + block^H), so apply the same symmetrization here.
-                block = 0.5 * (block + block.conj().T)
-                rows.append(rr.ravel())
-                columns.append(cc.ravel())
-                values.append(block.ravel())
-                continue
-            phased = block * phase
-            rows.extend((rr.ravel(), cc.T.ravel()))
-            columns.extend((cc.ravel(), rr.T.ravel()))
-            values.extend((phased.ravel(), phased.conj().T.ravel()))
-
-        if values:
-            matrix = sparse.coo_matrix(
-                (np.concatenate(values), (np.concatenate(rows), np.concatenate(columns))),
-                shape=(dimension, dimension), dtype=np.complex128,
-            ).tocsr()
-        else:
-            matrix = sparse.csr_matrix((dimension, dimension), dtype=np.complex128)
-        matrix.sum_duplicates()
-        matrix.eliminate_zeros()
-        return matrix
+        return assemble_sparse_blocks(blocks, atom_norbs, kpoint)
 
     def _make_solver(self, h_blocks, s_blocks, atom_norbs, model_metadata):
         if self.output_options["all_bands"] and self.solver_options["method"] not in ("auto", "dense"):
@@ -1080,13 +668,7 @@ class BandGapCalculator:
 
     @staticmethod
     def _check_hermitian(matrix, name):
-        difference = matrix - matrix.getH()
-        max_difference = float(np.max(np.abs(difference.data))) if difference.nnz else 0.0
-        scale = max(1.0, float(np.max(np.abs(matrix.data))) if matrix.nnz else 0.0)
-        if max_difference > 1e-9 * scale:
-            raise ValueError(f"{name}(k) is not Hermitian: residual {max_difference:.3e} (scale {scale:.3e}).")
-        if matrix.nnz and not np.all(np.isfinite(matrix.data)):
-            raise ValueError(f"{name}(k) contains non-finite values.")
+        check_hermitian(matrix, name)
 
     @staticmethod
     def _band_edges(evaluations, occupied):
@@ -1107,7 +689,7 @@ class BandGapCalculator:
             "numerical_allowance_eV": float(uncertainty),
         }
 
-    def _refine_extrema(self, evaluations, evaluate, occupied):
+    def _refine_extrema(self, evaluations, evaluate, occupied, xatol=1e-5):
         points = sorted(evaluations)
         if len(points) < 2:
             return
@@ -1129,7 +711,7 @@ class BandGapCalculator:
                 result = minimize_scalar(
                     lambda x: sign * evaluate(float(x))["spectrum"][band_rank][0],
                     bounds=(left, right), method="bounded",
-                    options={"xatol": 1e-5, "maxiter": 32},
+                    options={"xatol": xatol, "maxiter": 32},
                 )
                 evaluate(float(result.x))
 
@@ -1185,9 +767,11 @@ class BandGapCalculator:
                 break
             previous, n_k = edges, next_n
 
-        if self.k_options["local_refine"]:
+        mass_enabled = getattr(self, "output_options", {}).get("effective_mass", False)
+        if self.k_options["local_refine"] or mass_enabled:
             old_edges = self._band_edges(self._evaluations, occupied)
-            self._refine_extrema(self._evaluations, evaluate, occupied)
+            position_tol = getattr(self, "effective_mass_options", {}).get("position_tol", 1e-5)
+            self._refine_extrema(self._evaluations, evaluate, occupied, xatol=position_tol)
             new_edges = self._band_edges(self._evaluations, occupied)
             if convergence:
                 convergence[-1]["local_refinement_change_eV"] = float(max(
@@ -1252,6 +836,14 @@ class BandGapCalculator:
                 ])
         if self.output_options["plot"]:
             self._plot_outputs(result, k_values, ranks, eigenvalues)
+        from dpnegf.band.bandgap_cache import write_bandgap_state
+
+        run_config = self.results_path.parent / "run_config.json"
+        write_bandgap_state(
+            self.results_path, result, self.task_options,
+            structure=self.structure, checkpoint=self.checkpoint,
+            run_config=run_config if run_config.is_file() else None,
+        )
 
     def _plot_outputs(self, result, k_values, ranks, eigenvalues):
         from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -1359,7 +951,7 @@ class BandGapCalculator:
         solver_names = set()
         spectrum_cache_counts = {"hits": 0, "misses": 0}
 
-        def evaluate(coordinate):
+        def evaluate(coordinate, source="bandgap"):
             coordinate = float(coordinate)
             if mode == "periodic":
                 if not -1e-12 <= coordinate <= 0.5 + 1e-12:
@@ -1396,6 +988,7 @@ class BandGapCalculator:
                 self._evaluations[key] = {
                     "spectrum": spectrum, "allowance": float(allowance),
                     "solver": solver_name, "inertia_probes": int(probes),
+                    "source": source,
                 }
                 solver_names.add(solver_name)
             return self._evaluations[key]
@@ -1543,5 +1136,31 @@ class BandGapCalculator:
         if direct_gap > signed_gap + 1e-9:
             log.info("  minimum direct gap = %.6f eV", direct_gap)
         self._save_outputs(result)
+        if self.output_options["effective_mass"]:
+            from dpnegf.band.effective_mass import EffectiveMassCalculator
+
+            if not result["converged"]:
+                result["effective_mass"] = {
+                    "status": "bandgap_not_converged",
+                    "converged": False,
+                    "reason": "Bandgap convergence is required before effective-mass calculation.",
+                    "electron": None,
+                    "hole": None,
+                }
+            else:
+                mass_path = self.results_path / "effective_mass" if self.results_path is not None else None
+                mass_calculator = EffectiveMassCalculator(
+                    result, evaluate=evaluate, options=self.effective_mass_options,
+                    results_path=mass_path, plot=self.output_options["plot"],
+                )
+                with threadpool_limits(limits=1) if threadpool_limits is not None else contextlib.nullcontext():
+                    result["effective_mass"] = mass_calculator.compute()
+                for carrier in ("electron", "hole"):
+                    item = result["effective_mass"].get(carrier)
+                    if item and item.get("converged"):
+                        log.info(
+                            "  %s effective mass = %.6g m0 at k=%s",
+                            carrier, item["mass_over_m0"], item["k_fractional"],
+                        )
         return result
 
