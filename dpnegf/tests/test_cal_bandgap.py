@@ -14,6 +14,7 @@ from scipy import sparse
 
 import dpnegf.band.spectrum as spectrum_module
 import dpnegf.runner.band as band_module
+from dpnegf.band.bandgap_cache import hs_blocks_exactly_equal
 from dpnegf.runner.band import (
     BandGapCalculator,
     _checked_superlu_negative_count,
@@ -627,3 +628,98 @@ def test_local_refine_targets_only_candidate_bands(monkeypatch):
     conduction = min(item["spectrum"][3][0] for item in evaluations.values())
     assert valence == pytest.approx(0.0, abs=1e-8)
     assert conduction == pytest.approx(1.0, abs=1e-8)
+
+
+def test_hs_exact_comparison_requires_identical_h_and_s_blocks():
+    h = {"0_0_0_0_0": np.asarray([[1.0, 0.0], [0.0, 2.0]])}
+    s = {"0_0_0_0_0": np.asarray([[1.0, 0.0], [0.0, 1.0]])}
+    assert hs_blocks_exactly_equal(h, s, h.copy(), s.copy())
+    assert not hs_blocks_exactly_equal(h, None, h.copy(), s.copy())
+    changed_h = {"0_0_0_0_0": h["0_0_0_0_0"].copy()}
+    changed_h["0_0_0_0_0"][0, 0] += 1e-14
+    assert not hs_blocks_exactly_equal(h, s, changed_h, s.copy())
+    changed_s = {"0_0_0_0_0": s["0_0_0_0_0"].copy()}
+    changed_s["0_0_0_0_0"][0, 0] += 1e-14
+    assert not hs_blocks_exactly_equal(h, s, h.copy(), changed_s)
+    assert hs_blocks_exactly_equal(h, s, h.copy(), s.copy())
+
+
+def test_provenance_mismatch_exact_hs_reuses_and_migrates_spectra(tmp_path):
+    pytest.importorskip("dptb")
+    results = tmp_path / "results"
+
+    def calculate():
+        return BandGapCalculator(
+            structure=str(HBN_STRUCTURE), checkpoint=str(HBN_CHECKPOINT),
+            pbc=[False, False, False], results_path=str(results),
+            task_options=_finite_options("dense"),
+        ).compute()
+
+    first = calculate()
+    old_key = first["cache"]["hs_fingerprint"]
+    assert first["cache"]["status"] == "miss"
+    assert first["cache"]["spectrum_misses"] == 1
+    cache_path = results / "hs_blocks.npz"
+
+    original_version = band_module._package_version
+
+    def changed_version(name):
+        return "test-new-provenance" if name == "dpnegf" else original_version(name)
+
+    with patch("dpnegf.runner.band._package_version", side_effect=changed_version):
+        second = calculate()
+        assert second["cache"]["status"] == "content_verified"
+        assert second["cache"]["content_hit"] is True
+        assert second["cache"]["inference_performed"] is True
+        assert second["cache"]["hs_fingerprint"] != old_key
+        assert second["cache"]["migrated_from_hs_fingerprint"] == old_key
+        assert second["cache"]["spectrum_hits"] == 1
+        assert second["cache"]["spectrum_misses"] == 0
+        assert second["cache"]["spectrum_migrations"] == 1
+        assert second["signed_gap_eV"] == pytest.approx(first["signed_gap_eV"], abs=1e-12)
+        with np.load(cache_path, allow_pickle=False) as archive:
+            metadata = json.loads(str(archive["metadata"].item()))
+        assert metadata["cache_key"] == second["cache"]["hs_fingerprint"]
+        assert old_key in metadata["legacy_cache_keys"]
+
+        with patch("dptb.nn.build.build_model", side_effect=AssertionError("model must not be rebuilt")):
+            third = calculate()
+        assert third["cache"]["status"] == "hit"
+        assert third["cache"]["inference_performed"] is False
+        assert third["cache"]["spectrum_hits"] == 1
+        assert third["cache"]["spectrum_misses"] == 0
+        assert third["cache"]["spectrum_migrations"] == 0
+
+
+def test_provenance_mismatch_with_changed_hs_rejects_old_spectra(tmp_path):
+    pytest.importorskip("dptb")
+    results = tmp_path / "results"
+
+    def calculate():
+        return BandGapCalculator(
+            structure=str(HBN_STRUCTURE), checkpoint=str(HBN_CHECKPOINT),
+            pbc=[False, False, False], results_path=str(results),
+            task_options=_finite_options("dense"),
+        ).compute()
+
+    first = calculate()
+    cache_path = results / "hs_blocks.npz"
+    with np.load(cache_path, allow_pickle=False) as archive:
+        arrays = {key: np.array(archive[key], copy=True) for key in archive.files}
+    arrays["h_0"][0, 0] += 1e-3
+    with cache_path.open("wb") as stream:
+        np.savez_compressed(stream, **arrays)
+
+    original_version = band_module._package_version
+
+    def changed_version(name):
+        return "test-new-provenance" if name == "dpnegf" else original_version(name)
+
+    with patch("dpnegf.runner.band._package_version", side_effect=changed_version):
+        second = calculate()
+    assert second["cache"]["status"] == "miss"
+    assert second["cache"]["content_hit"] is False
+    assert second["cache"]["spectrum_hits"] == 0
+    assert second["cache"]["spectrum_misses"] == 1
+    assert second["cache"]["spectrum_migrations"] == 0
+    assert second["cache"]["hs_fingerprint"] != first["cache"]["hs_fingerprint"]

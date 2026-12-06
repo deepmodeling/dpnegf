@@ -9,7 +9,12 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from dpnegf.band.bandgap_cache import BandGapCacheInspector
+from dpnegf.band.bandgap_cache import (
+    BandGapCacheInspector,
+    BandGapEvaluationSession,
+    _save_cached_spectrum,
+    _spectrum_identity,
+)
 from dpnegf.band.effective_mass import (
     BandGapNotConvergedError,
     EffectiveMassCalculator,
@@ -291,3 +296,53 @@ def test_cache_inspection_rejects_mismatched_hs_fingerprint(tmp_path):
     inspection = BandGapCacheInspector(tmp_path).inspect()
     assert inspection.stage == "cache_invalid"
     assert inspection.ready is False
+
+
+def test_restored_session_migrates_legacy_spectrum_identity(tmp_path):
+    current_key = "current-hs-key"
+    legacy_key = "legacy-hs-key"
+    cache_path = tmp_path / "hs_blocks.npz"
+    h_blocks = {
+        "0_0_0_0_0": np.asarray([[-0.5]], dtype=float),
+        "1_1_0_0_0": np.asarray([[0.5]], dtype=float),
+    }
+    s_blocks = {
+        "0_0_0_0_0": np.asarray([[1.0]]),
+        "1_1_0_0_0": np.asarray([[1.0]]),
+    }
+    BandGapCalculator._write_cached_blocks(
+        cache_path, current_key, h_blocks, s_blocks, [1, 1], {},
+        legacy_keys=[legacy_key],
+    )
+    result = {
+        "periodic_axis": 2,
+        "occupied_bands": 1,
+        "band_indices": [1, 2],
+        "cache": {
+            "hs_fingerprint": current_key,
+            "legacy_hs_fingerprints": [legacy_key],
+        },
+    }
+    task_options = {
+        "solver_options": {"method": "dense"},
+        "cache_options": {"use_saved": True, "save": True},
+    }
+    session = BandGapEvaluationSession(
+        result, task_options, cache_path, tmp_path / "hs_blocks_spectra",
+    )
+    kpoint = np.asarray([0.0, 0.0, 0.1])
+    old_identity = _spectrum_identity(
+        kpoint, [1, 2], 1, legacy_key, session.solver_options,
+    )
+    old_path = session.spectrum_cache_dir / f"{old_identity}.npz"
+    old_spectrum = {1: (-0.5, 0.0), 2: (0.5, 0.0)}
+    _save_cached_spectrum(
+        old_path, old_identity, old_spectrum, [1, 2], 0.0, "dense", 0,
+    )
+
+    item = session.evaluate(0.1)
+    assert item["spectrum"][1][0] == pytest.approx(-0.5)
+    assert item["spectrum"][2][0] == pytest.approx(0.5)
+    assert session.cache_counts == {"hits": 1, "misses": 0, "migrations": 1}
+    current_path, _ = session._cache_path(kpoint)
+    assert current_path.is_file()
