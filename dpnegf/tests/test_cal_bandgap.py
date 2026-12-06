@@ -12,8 +12,9 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-import dpnegf.runner.cal_bandgap as cal_bandgap_module
-from dpnegf.runner.cal_bandgap import (
+import dpnegf.band.spectrum as spectrum_module
+import dpnegf.runner.band as band_module
+from dpnegf.runner.band import (
     BandGapCalculator,
     _checked_superlu_negative_count,
     _solve_shift_invert,
@@ -49,6 +50,8 @@ def test_bandgap_schema_defaults_and_rejects_invalid_periodicity():
     assert options["k_options"]["max_nk"] == 65
     assert options["k_options"]["gap_tol"] == pytest.approx(0.01)
     assert options["cache_options"]["use_saved"] is True
+    assert options["output_options"]["effective_mass"] is False
+    assert options["effective_mass_options"]["max_refinements"] == 4
 
     with pytest.raises(ValueError, match="future release"):
         normalize_run({
@@ -161,13 +164,13 @@ def test_checked_shift_invert_recovers_global_band_indices():
 def test_shift_invert_uses_window_probes_not_full_bisection(monkeypatch):
     """Sigma seeding and index verification must not bisect every band."""
     calls = {"n": 0}
-    original = cal_bandgap_module._inertia_count_below
+    original = spectrum_module._inertia_count_below
 
     def counting(hamiltonian, overlap, energy):
         calls["n"] += 1
         return original(hamiltonian, overlap, energy)
 
-    monkeypatch.setattr(cal_bandgap_module, "_inertia_count_below", counting)
+    monkeypatch.setattr(spectrum_module, "_inertia_count_below", counting)
     expected = np.linspace(-5.0, 5.0, 64)
     hamiltonian = sparse.diags(expected, dtype=np.complex128, format="csr")
     overlap = sparse.eye(64, dtype=np.complex128, format="csr")
@@ -184,13 +187,13 @@ def test_shift_invert_uses_window_probes_not_full_bisection(monkeypatch):
 
 def test_shift_invert_warm_start_hint_skips_coarse_location(monkeypatch):
     calls = {"n": 0}
-    original = cal_bandgap_module._inertia_count_below
+    original = spectrum_module._inertia_count_below
 
     def counting(hamiltonian, overlap, energy):
         calls["n"] += 1
         return original(hamiltonian, overlap, energy)
 
-    monkeypatch.setattr(cal_bandgap_module, "_inertia_count_below", counting)
+    monkeypatch.setattr(spectrum_module, "_inertia_count_below", counting)
     expected = np.linspace(-5.0, 5.0, 64)
     hamiltonian = sparse.diags(expected, dtype=np.complex128, format="csr")
     overlap = sparse.eye(64, dtype=np.complex128, format="csr")
@@ -212,13 +215,13 @@ def test_shift_invert_warm_start_hint_skips_coarse_location(monkeypatch):
 def test_shift_invert_repositions_complete_but_misaligned_window(monkeypatch):
     """A complete window at wrong band indices moves sigma instead of growing."""
     eigsh_calls = []
-    real_eigsh = cal_bandgap_module.eigsh
+    real_eigsh = spectrum_module.eigsh
 
     def spy(hamiltonian, k, M, sigma, **kwargs):
         eigsh_calls.append({"k": k, "sigma": sigma})
         return real_eigsh(hamiltonian, k=k, M=M, sigma=sigma, **kwargs)
 
-    monkeypatch.setattr(cal_bandgap_module, "eigsh", spy)
+    monkeypatch.setattr(spectrum_module, "eigsh", spy)
     expected = np.linspace(-5.0, 5.0, 64)
     hamiltonian = sparse.diags(expected, dtype=np.complex128, format="csr")
     overlap = sparse.eye(64, dtype=np.complex128, format="csr")
@@ -368,7 +371,7 @@ def test_realspace_blocks_match_native_hr2hk_for_complex_kpoints():
 
     # Run the native DeePTB calls under the same default-dtype guard used by
     # the calculator: the process default dtype may be polluted by other tests.
-    with cal_bandgap_module._torch_default_dtype(torch.float32):
+    with band_module._torch_default_dtype(torch.float32):
         model = build_model(checkpoint=str(HBN_CHECKPOINT), common_options={"device": "cpu"})
     atoms = read(str(HBN_STRUCTURE))
     cell = np.asarray(atoms.cell).copy()
@@ -377,7 +380,7 @@ def test_realspace_blocks_match_native_hr2hk_for_complex_kpoints():
     atoms.set_pbc([False, False, True])
     cutoffs = dict(zip(("r_max", "er_max", "oer_max"),
                        get_cutoffs_from_model_options(model.model_options)))
-    with cal_bandgap_module._torch_default_dtype(model.dtype):
+    with band_module._torch_default_dtype(model.dtype):
         data = AtomicData.to_AtomicDataDict(AtomicData.from_ase(atoms, **cutoffs).to("cpu"))
         data = model.idp(data)
         kpoints = np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 0.2], [0.0, 0.0, 0.5]])
@@ -460,6 +463,7 @@ def test_bandgap_cli_task_writes_reviewable_outputs(tmp_path):
     assert (result_dir / "bands.csv").is_file()
     assert (result_dir / "bands.png").is_file()
     assert (result_dir / "gap.png").is_file()
+    assert (result_dir / "bandgap_state.json").is_file()
     assert json.loads((result_dir / "gap.json").read_text())["signed_gap_eV"] == pytest.approx(result["signed_gap_eV"])
 
 
@@ -480,13 +484,13 @@ def test_run_import_defers_transport_runners():
 def test_shift_invert_warm_start_seeded_from_nearest_k(monkeypatch):
     pytest.importorskip("dptb")
     hints = []
-    original = cal_bandgap_module._solve_shift_invert
+    original = band_module._solve_shift_invert
 
     def recording(hamiltonian, overlap, ranks, solver_options, shift_hint=None):
         hints.append(shift_hint)
         return original(hamiltonian, overlap, ranks, solver_options, shift_hint=shift_hint)
 
-    monkeypatch.setattr(cal_bandgap_module, "_solve_shift_invert", recording)
+    monkeypatch.setattr(band_module, "_solve_shift_invert", recording)
     calculator = BandGapCalculator(
         structure=str(HBN_STRUCTURE),
         checkpoint=str(HBN_CHECKPOINT),
@@ -590,13 +594,13 @@ def test_min_nk_forces_refinement_past_premature_stability():
 
 def test_local_refine_targets_only_candidate_bands(monkeypatch):
     refine_calls = []
-    real_minimize = cal_bandgap_module.minimize_scalar
+    real_minimize = band_module.minimize_scalar
 
     def spy(fun, **kwargs):
         refine_calls.append(fun)
         return real_minimize(fun, **kwargs)
 
-    monkeypatch.setattr(cal_bandgap_module, "minimize_scalar", spy)
+    monkeypatch.setattr(band_module, "minimize_scalar", spy)
 
     evaluations = {}
 

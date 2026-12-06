@@ -79,7 +79,7 @@ def run(
     struct_file = run_opt["structure"]
 
     if task == "cal_bandgap":
-        from dpnegf.runner.cal_bandgap import BandGapCalculator
+        from dpnegf.runner.band import BandGapCalculator
 
         calculator = BandGapCalculator(
             checkpoint=init_model,

@@ -748,7 +748,11 @@ def validate_cal_bandgap_options(data):
         "k_options": {"initial_nk": 9, "min_nk": 17, "max_nk": 65, "gap_tol": 0.01, "local_refine": False},
         "output_options": {
             "bands_per_side": 4, "all_bands": False, "plot": True,
-            "plot_nk": 0, "plot_window": None,
+            "plot_nk": 0, "plot_window": None, "effective_mass": False,
+        },
+        "effective_mass_options": {
+            "relative_tol": 0.05, "absolute_tol": 0.01, "position_tol": 1e-5,
+            "initial_half_width": None, "max_refinements": 4,
         },
         "cache_options": {"use_saved": True, "save": True, "path": None},
     }
@@ -761,6 +765,7 @@ def validate_cal_bandgap_options(data):
     solver = task["solver_options"]
     k_options = task["k_options"]
     output = task["output_options"]
+    effective_mass = task["effective_mass_options"]
 
     if structure["mode"] not in ("auto", "finite", "periodic"):
         raise ValueError("cal_bandgap.structure_options.mode must be auto, finite, or periodic.")
@@ -859,6 +864,20 @@ def validate_cal_bandgap_options(data):
         or plot_window[0] >= plot_window[1]
     ):
         raise ValueError("output_options.plot_window must be null or two finite, increasing energies.")
+
+    for key in ("relative_tol", "absolute_tol", "position_tol"):
+        value = effective_mass[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"effective_mass_options.{key} must be finite and positive.")
+    half_width = effective_mass["initial_half_width"]
+    if half_width is not None and (
+        isinstance(half_width, bool) or not isinstance(half_width, (int, float))
+        or not math.isfinite(half_width) or not 0 < half_width <= 0.5
+    ):
+        raise ValueError("effective_mass_options.initial_half_width must be null or in (0, 0.5].")
+    if not isinstance(effective_mass["max_refinements"], int) or isinstance(effective_mass["max_refinements"], bool) \
+            or effective_mass["max_refinements"] < 2:
+        raise ValueError("effective_mass_options.max_refinements must be an integer of at least 2.")
 
 
 # (flat legacy key)  -> tuple describing where it now lives inside task_options.
@@ -1014,6 +1033,20 @@ def cal_bandgap():
                      doc="Additional evenly spaced k points to evaluate for plotting (0 disables them)."),
             Argument("plot_window", [list, None], optional=True, default=None,
                      doc="Optional [minimum, maximum] energy window in eV relative to the plotted reference."),
+            Argument("effective_mass", bool, optional=True, default=False,
+                     doc="Compute directional electron and hole effective masses after bandgap convergence."),
+        ]),
+        Argument("effective_mass_options", dict, optional=True, default={}, sub_fields=[
+            Argument("relative_tol", [float, int], optional=True, default=0.05,
+                     doc="Relative tolerance for adjacent local-grid and fitting-window effective masses."),
+            Argument("absolute_tol", [float, int], optional=True, default=0.01,
+                     doc="Absolute effective-mass tolerance in units of the free-electron mass."),
+            Argument("position_tol", [float, int], optional=True, default=1e-5,
+                     doc="Fractional axial position tolerance used for band-edge refinement."),
+            Argument("initial_half_width", [float, int, None], optional=True, default=None,
+                     doc="Initial fractional local fitting half-width; null selects it from the converged k grid."),
+            Argument("max_refinements", int, optional=True, default=4,
+                     doc="Maximum density refinement level per local fitting window (at least 2)."),
         ]),
         Argument("cache_options", dict, optional=True, default={}, sub_fields=[
             Argument("use_saved", bool, optional=True, default=True,
