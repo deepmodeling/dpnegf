@@ -41,6 +41,7 @@ examples/CNT/*long*
 examples/long_cnt/*
 CLAUDE*
 ai_docs/*
+.claude/
 
 
 run_config.json
