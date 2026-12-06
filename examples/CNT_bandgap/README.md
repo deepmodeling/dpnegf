@@ -71,8 +71,16 @@ for explanation only; field values match `input.json`.
   "plot": true,              // write bands.png / gap.png (no display server required)
   "plot_nk": 0,              // extra evenly spaced k points for plotting (0 = none); new points
                              // re-summarize the gap
-  "plot_window": null        // plotted energy window [min, max] (eV) relative to the mid-gap reference;
+  "plot_window": null,       // plotted energy window [min, max] (eV) relative to the mid-gap reference;
                              // null = all retained bands
+  "effective_mass": true     // after gap convergence, compute electron/hole curvature along the periodic axis
+},
+"effective_mass_options": {
+  "relative_tol": 0.05,      // relative tolerance for local density and fitting-window convergence
+  "absolute_tol": 0.01,      // absolute mass tolerance in units of the free-electron mass m0
+  "position_tol": 1e-5,      // fractional axial tolerance for automatic band-edge refinement
+  "initial_half_width": null,// local fractional fitting half-width; null = inferred from the final global grid
+  "max_refinements": 4       // maximum density level per fitting window (5, 9, 17, ... local points)
 }
 ```
 
@@ -93,10 +101,15 @@ dpnegf run input.json \
 
 The first run performs the e3 inference and solves the nested k grids; on this
 structure each sparse solve takes tens of seconds on CPU, so expect a few
-minutes in total (about 6 minutes for the default run: inference plus the
-9-point and 17-point grids). Reruns hit the two-level cache
-(`output_cli/results/hs_blocks.npz` plus per-k spectra) and skip both the model
-build and already solved k points.
+minutes for the bandgap (about 6 minutes for inference plus the 9-point and
+17-point grids). Effective-mass refinement adds real local solves around the
+converged VBM and CBM and therefore increases the runtime. Reruns hit the
+two-level cache (`output_cli/results/hs_blocks.npz` plus per-k spectra) and
+skip both the model build and already solved k points. If provenance changes
+(for example after a package-version change), the calculator performs one
+current inference and compares every real-space H/S block exactly. Exact H/S
+equality permits legacy spectra to be reused and migrated to the current cache
+identity; any H or S difference disables legacy-spectrum reuse.
 
 The log reports the resolved spectrum solver and orbital count, then tracks
 the adaptive k search level by level — grid size, gap, band-edge and gap
@@ -117,10 +130,11 @@ cal_bandgap finished: positive_gap, converged=True.
 python run_api.py
 ```
 
-`run_api.py` points its cache at the CLI output directory, so after the CLI
-run it starts from the cached H/S blocks (no model construction) and reuses
-all 17 cached spectra — it finishes in a few seconds and writes its own
-outputs under `output_api/results`.
+`run_api.py` points its cache at the CLI output directory, so after a CLI run
+with effective mass enabled it starts from the cached H/S blocks (no model
+construction) and reuses both the 17 global-grid spectra and matching local
+spectra. A legacy gap-only cache still needs the additional local solves.
+Outputs are written under `output_api/results`.
 
 ## Expected results
 
@@ -131,14 +145,43 @@ For the (7,0) CNT the calculator reports a direct gap at Γ:
 - `converged = true` at the 17-point grid: VBM/CBM are unchanged between the
   9- and 17-point grids (flat band edges at Γ), and `min_nk = 17` is the
   first grid allowed to accept the criterion, recorded in `k_convergence`;
+- with `max_refinements = 2`, the independently resumed legacy-cache example
+  gives electron and hole masses of approximately `0.18115 m0` and `0.12276 m0`
+  along z at Γ; both pass density and fitting-window checks at a final
+  fractional half-width of `0.03125`;
 - solver entries per k point are `shift-invert`, with the inertia-probe count
   in `k_spectra` showing the warm start (the first k point needs a coarse
   shift location, later k points only need the window-verification probes).
 
 Outputs (under `OUTPUT/results/`): `gap.json` (headline values and
-diagnostics), `bands.npz` / `bands.csv` (near-gap spectra per k),
-`band_edges.csv`, and `bands.png` / `gap.png` plots — `gap.png` is annotated
-with the final gap value, status, and the VBM/CBM positions.
+diagnostics), `bandgap_state.json` (recovery manifest), `bands.npz` /
+`bands.csv` (near-gap spectra per k), `band_edges.csv`, and `bands.png` /
+`gap.png` plots. Effective-mass results are independent of the frozen bandgap
+files and are written under `OUTPUT/results/effective_mass/`:
+`effective_mass.json`, `state.json`, `history.csv`, `local_samples.npz`, and
+`fit.png` when plotting is enabled.
+
+## Resume effective mass from an existing bandgap cache
+
+A completed `output_cli` can be reused without rebuilding the model or running
+the global bandgap search again. Legacy results that predate
+`bandgap_state.json` are also accepted when `gap.json` and the H/S fingerprint
+validate successfully:
+
+```python
+from dpnegf.band.effective_mass import EffectiveMassCalculator
+
+calculator = EffectiveMassCalculator.from_bandgap_cache("output_cli")
+state = calculator.inspect_cache()
+print(state.stage, state.ready)  # bandgap_converged True
+result = calculator.compute()
+```
+
+The standalone calculator first checks the cache stage and bandgap
+convergence. It reuses matching per-k spectra, appends only newly required
+local spectra to the shared cache, and does not rewrite `gap.json` or the
+original band-structure outputs. Its own `state.json` supports continuation
+from the last committed local fitting level.
 
 See `docs/cal_bandgap.md` for the full option schema, solver descriptions and
 numerical limitations.

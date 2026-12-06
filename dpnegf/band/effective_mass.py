@@ -1,0 +1,632 @@
+"""Electron and hole effective masses from converged one-dimensional bands."""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import json
+import logging
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+from scipy.constants import electron_mass, elementary_charge, hbar
+
+from dpnegf.band.bandgap_cache import (
+    BandGapCacheInspection,
+    BandGapCacheInspector,
+    BandGapEvaluationSession,
+    _atomic_write_json,
+    _json_fingerprint,
+    bandgap_result_identity,
+)
+
+log = logging.getLogger(__name__)
+
+_ALGORITHM_VERSION = "effective-mass-v1"
+_MASS_CONSTANT_EV_A2 = hbar ** 2 / electron_mass / elementary_charge * 1e20
+_MAX_WINDOW_REFINEMENTS = 2
+
+
+class BandGapNotConvergedError(RuntimeError):
+    """Raise when effective mass is requested before bandgap convergence."""
+
+
+class EffectiveMassCalculator:
+    """Compute carrier effective masses near converged VBM and CBM positions.
+
+    Args:
+        bandgap_result (dict): Converged result returned by ``BandGapCalculator``.
+        evaluate (callable, optional): Function accepting one fractional axial
+            coordinate and returning an ordered-spectrum record. It is supplied
+            directly for in-process calculations or restored from cache.
+        options (dict, optional): Local fitting and convergence controls.
+        results_path (str or pathlib.Path, optional): Directory for independent
+            effective-mass state and result files.
+        plot (bool): Whether to write a local-fit plot when output is enabled.
+        inspection (BandGapCacheInspection, optional): Cache inspection used by
+            a standalone restored calculation.
+    """
+
+    def __init__(self, bandgap_result, evaluate=None, options=None,
+                 results_path=None, plot=False, inspection=None):
+        self.bandgap_result = bandgap_result
+        self._evaluate = evaluate
+        self.options = dict(options or {})
+        for key, value in {
+            "relative_tol": 0.05,
+            "absolute_tol": 0.01,
+            "position_tol": 1e-5,
+            "initial_half_width": None,
+            "max_refinements": 4,
+        }.items():
+            self.options.setdefault(key, value)
+        self._validate_options()
+        self.results_path = Path(results_path) if results_path is not None else None
+        self.plot = bool(plot)
+        self.inspection = inspection
+        self._session = None
+        self._edge_states = {}
+        self._state_loaded = False
+        self._bandgap_identity = bandgap_result_identity(bandgap_result)
+        self._options_identity = _json_fingerprint({
+            "algorithm_version": _ALGORITHM_VERSION,
+            "options": self.options,
+        })
+        self.axis = bandgap_result.get("periodic_axis")
+        self.reciprocal_vector = self._reciprocal_vector()
+        self.reciprocal_norm = float(np.linalg.norm(self.reciprocal_vector)) if self.reciprocal_vector is not None else None
+
+    @classmethod
+    def from_bandgap_cache(cls, output_path, options=None, results_path=None,
+                           run_config=None, structure=None, checkpoint=None,
+                           plot=False):
+        """Create an independent calculator from an existing bandgap output.
+
+        Args:
+            output_path (str or pathlib.Path): CLI output directory, results
+                directory, or ``gap.json`` path.
+            options (dict, optional): Effective-mass fitting controls.
+            results_path (str or pathlib.Path, optional): Property output
+                directory. Defaults to ``results/effective_mass``.
+            run_config (str or pathlib.Path, optional): Explicit legacy config.
+            structure (str or pathlib.Path, optional): Original structure for
+                additional provenance validation.
+            checkpoint (str or pathlib.Path, optional): Original checkpoint for
+                source fingerprint validation.
+            plot (bool): Whether to write a local-fit plot.
+
+        Returns:
+            EffectiveMassCalculator: Calculator whose ``inspect_cache`` method
+            reports whether ``compute`` can start.
+        """
+        inspection = BandGapCacheInspector(
+            output_path, run_config=run_config,
+            structure=structure, checkpoint=checkpoint,
+        ).inspect()
+        destination = results_path or inspection.results_dir / "effective_mass"
+        return cls(
+            inspection.bandgap_result or {},
+            options=options,
+            results_path=destination,
+            plot=plot,
+            inspection=inspection,
+        )
+
+    def inspect_cache(self):
+        """Return the current bandgap cache inspection.
+
+        Returns:
+            BandGapCacheInspection: Stage and readiness information.
+        """
+        if self.inspection is not None:
+            return self.inspection
+        converged = bool(self.bandgap_result.get("converged"))
+        results_path = self.results_path or Path(".")
+        return BandGapCacheInspection(
+            stage="bandgap_converged" if converged else "bandgap_not_converged",
+            ready=converged,
+            output_dir=results_path.parent,
+            results_dir=results_path,
+            bandgap_result=self.bandgap_result,
+        )
+
+    def _reciprocal_vector(self):
+        if self.axis is None or "cell_angstrom" not in self.bandgap_result:
+            return None
+        cell = np.asarray(self.bandgap_result["cell_angstrom"], dtype=float)
+        axis = int(self.axis)
+        try:
+            reciprocal = 2.0 * np.pi * np.linalg.inv(cell).T
+            return reciprocal[axis]
+        except np.linalg.LinAlgError:
+            vector = cell[axis]
+            norm2 = float(np.dot(vector, vector))
+            if norm2 <= 0.0:
+                raise ValueError("The periodic cell vector must be nonzero for effective mass.")
+            return 2.0 * np.pi * vector / norm2
+
+    def _ensure_evaluator(self):
+        if self._evaluate is not None:
+            return
+        if self.inspection is None or not self.inspection.ready:
+            messages = "; ".join(self.inspection.messages) if self.inspection else "No spectrum evaluator was provided."
+            raise BandGapNotConvergedError(messages)
+        self._session = BandGapEvaluationSession.from_inspection(self.inspection)
+        self._evaluate = self._session.evaluate
+
+    def _validate_options(self):
+        for key in ("relative_tol", "absolute_tol", "position_tol"):
+            value = self.options[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"effective_mass_options.{key} must be finite and positive.")
+        half_width = self.options["initial_half_width"]
+        if half_width is not None and (
+            isinstance(half_width, bool) or not isinstance(half_width, (int, float))
+            or not math.isfinite(half_width) or not 0 < half_width <= 0.5
+        ):
+            raise ValueError("effective_mass_options.initial_half_width must be null or in (0, 0.5].")
+        maximum = self.options["max_refinements"]
+        if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 2:
+            raise ValueError("effective_mass_options.max_refinements must be an integer of at least 2.")
+
+    def _not_applicable(self, reason):
+        result = {
+            "algorithm_version": _ALGORITHM_VERSION,
+            "status": "not_applicable",
+            "converged": False,
+            "reason": reason,
+            "bandgap_result_identity": self._bandgap_identity,
+            "electron": None,
+            "hole": None,
+        }
+        self._persist_state("not_applicable")
+        self._save_outputs(result)
+        return result
+
+    def _load_resume_state(self):
+        if self._state_loaded:
+            return
+        self._state_loaded = True
+        if self.results_path is None:
+            return
+        path = self.results_path / "state.json"
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Could not read effective-mass state {path}: {exc}") from exc
+        if (
+            payload.get("bandgap_result_identity") != self._bandgap_identity
+            or payload.get("options_identity") != self._options_identity
+        ):
+            log.info("Ignoring effective-mass state with a different bandgap result or options.")
+            return
+        self._edge_states = payload.get("edges", {})
+
+    def _persist_state(self, status="running"):
+        if self.results_path is None:
+            return
+        payload = {
+            "schema_version": 1,
+            "algorithm_version": _ALGORITHM_VERSION,
+            "status": status,
+            "bandgap_result_identity": self._bandgap_identity,
+            "options_identity": self._options_identity,
+            "options": self.options,
+            "edges": self._edge_states,
+        }
+        _atomic_write_json(self.results_path / "state.json", payload)
+
+    def _initial_half_width(self):
+        if self.options["initial_half_width"] is not None:
+            return float(self.options["initial_half_width"])
+        levels = self.bandgap_result.get("k_convergence") or []
+        if levels and int(levels[-1].get("nk", 1)) > 1:
+            spacing = 0.5 / (int(levels[-1]["nk"]) - 1)
+        else:
+            coordinates = sorted(
+                float(point[self.axis]) for point in self.bandgap_result.get("kpoints_fractional", [])
+            )
+            differences = [b - a for a, b in zip(coordinates, coordinates[1:]) if b - a > 1e-8]
+            spacing = float(np.median(differences)) if differences else 0.0625
+        return min(2.0 * spacing, 0.125)
+
+    def _is_close(self, first, second):
+        if first is None or second is None:
+            return False
+        difference = abs(first - second)
+        return difference <= float(self.options["absolute_tol"]) + float(
+            self.options["relative_tol"]
+        ) * max(abs(first), abs(second))
+
+    def _mapped_coordinate(self, center, offset):
+        coordinate = float((center + offset) % 1.0)
+        if coordinate > 0.5:
+            coordinate = 1.0 - coordinate
+        if math.isclose(coordinate, 1.0, abs_tol=1e-12) or math.isclose(coordinate, 0.0, abs_tol=1e-12):
+            coordinate = 0.0
+        return float(round(coordinate, 12))
+
+    def _edge_definition(self, label):
+        occupied = int(self.bandgap_result["occupied_bands"])
+        if label == "electron":
+            return {
+                "rank": occupied + 1,
+                "center": float(self.bandgap_result["cbm_k_fractional"][self.axis]),
+                "k_fractional": self.bandgap_result["cbm_k_fractional"],
+                "edge_energy": float(self.bandgap_result["cbm_eV"]),
+                "sign": 1.0,
+            }
+        return {
+            "rank": occupied,
+            "center": float(self.bandgap_result["vbm_k_fractional"][self.axis]),
+            "k_fractional": self.bandgap_result["vbm_k_fractional"],
+            "edge_energy": float(self.bandgap_result["vbm_eV"]),
+            "sign": -1.0,
+        }
+
+    def _degeneracy_status(self, edge):
+        rank = edge["rank"]
+        adjacent = rank - 1 if edge["sign"] < 0 else rank + 1
+        item = self._evaluate(edge["center"], source="effective_mass_edge")
+        spectrum = item["spectrum"]
+        if adjacent not in spectrum:
+            return None
+        allowance = max(spectrum[rank][1], spectrum[adjacent][1])
+        tolerance = max(1e-7, 10.0 * allowance)
+        if abs(spectrum[rank][0] - spectrum[adjacent][0]) <= tolerance:
+            return "degenerate_edge"
+        return None
+
+    def _fit_level(self, edge, half_width, density_level, window_index):
+        intervals = 4 * 2 ** int(density_level)
+        offsets = np.linspace(-half_width, half_width, intervals + 1)
+        samples = []
+        for offset in offsets:
+            coordinate = self._mapped_coordinate(edge["center"], float(offset))
+            item = self._evaluate(coordinate, source="effective_mass")
+            energy, allowance = item["spectrum"][edge["rank"]]
+            samples.append({
+                "offset_fractional": float(offset),
+                "coordinate_fractional": float(coordinate),
+                "energy_eV": float(energy),
+                "allowance_eV": float(allowance),
+            })
+        q = np.asarray([item["offset_fractional"] for item in samples]) * self.reciprocal_norm
+        energies = np.asarray([item["energy_eV"] for item in samples])
+        allowances = np.asarray([item["allowance_eV"] for item in samples])
+        design = np.column_stack((np.ones(len(q)), q, 0.5 * q ** 2))
+        coefficients, _, _, _ = np.linalg.lstsq(design, energies, rcond=None)
+        weights = np.linalg.pinv(design)[2]
+        curvature_allowance = float(np.sum(np.abs(weights) * allowances))
+        fitted = design @ coefficients
+        residual = float(np.sqrt(np.mean((energies - fitted) ** 2)))
+        curvature = float(coefficients[2])
+        sign_ok = curvature * edge["sign"] > 0.0 and math.isfinite(curvature)
+        unresolved = curvature_allowance > 0.0 and abs(curvature) <= 2.0 * curvature_allowance
+        flat = abs(curvature) <= 1e-12
+        valid = sign_ok and not unresolved and not flat
+        if sign_ok and not flat:
+            mass = float(edge["sign"] * _MASS_CONSTANT_EV_A2 / curvature)
+            mass_allowance = float(
+                abs(_MASS_CONSTANT_EV_A2 * curvature_allowance / curvature ** 2)
+            )
+        else:
+            mass = None
+            mass_allowance = None
+        if flat or unresolved:
+            reason = "unresolved_curvature"
+        elif not sign_ok:
+            reason = "wrong_curvature_sign"
+        else:
+            reason = None
+        vertex_offset = None
+        if abs(curvature) > 1e-14:
+            vertex_offset = float(-coefficients[1] / curvature / self.reciprocal_norm)
+        return {
+            "window_index": int(window_index),
+            "density_level": int(density_level),
+            "half_width_fractional": float(half_width),
+            "n_points": len(samples),
+            "mass_over_m0": mass,
+            "curvature_eV_A2": curvature,
+            "curvature_allowance_eV_A2": curvature_allowance,
+            "mass_allowance_over_m0": mass_allowance,
+            "fit_coefficients": [float(value) for value in coefficients],
+            "fit_residual_eV": residual,
+            "fit_vertex_offset_fractional": vertex_offset,
+            "valid": bool(valid),
+            "reason": reason,
+            "samples": samples,
+        }
+
+    @staticmethod
+    def _change(first, second):
+        if first is None or second is None:
+            return None, None
+        absolute = abs(first - second)
+        return float(absolute), float(absolute / max(abs(first), abs(second), 1e-14))
+
+    def _terminal_result(self, label, edge, fit, history, status):
+        converged = status == "converged"
+        return {
+            "status": status,
+            "converged": converged,
+            "mass_over_m0": fit["mass_over_m0"] if converged else None,
+            "last_estimate_over_m0": fit["mass_over_m0"],
+            "band_index": int(edge["rank"]),
+            "k_fractional": list(map(float, edge["k_fractional"])),
+            "edge_energy_eV": edge["edge_energy"],
+            "curvature_eV_A2": fit["curvature_eV_A2"],
+            "curvature_allowance_eV_A2": fit["curvature_allowance_eV_A2"],
+            "mass_allowance_over_m0": fit["mass_allowance_over_m0"],
+            "fit_half_width_fractional": fit["half_width_fractional"],
+            "fit_window_index": fit["window_index"],
+            "fit_density_level": fit["density_level"],
+            "fit_residual_eV": fit["fit_residual_eV"],
+            "fit_vertex_offset_fractional": fit["fit_vertex_offset_fractional"],
+            "history": history,
+        }
+
+    def _compute_edge(self, label):
+        edge = self._edge_definition(label)
+        saved = self._edge_states.get(label, {})
+        if (saved.get("result") or {}).get("converged"):
+            result = dict(saved["result"])
+            result["history"] = saved.get("history", [])
+            return result
+        degeneracy = self._degeneracy_status(edge)
+        if degeneracy is not None:
+            result = {
+                "status": degeneracy,
+                "converged": False,
+                "mass_over_m0": None,
+                "last_estimate_over_m0": None,
+                "band_index": int(edge["rank"]),
+                "k_fractional": list(map(float, edge["k_fractional"])),
+                "history": saved.get("history", []),
+            }
+            self._edge_states[label] = {"result": result, "history": result["history"]}
+            self._persist_state("partially_converged")
+            return result
+
+        history = saved.get("history", [])
+        checkpoint = saved.get("checkpoint") or {
+            "half_width": self._initial_half_width(),
+            "window_index": 0,
+            "next_density_level": 0,
+            "previous_mass": None,
+            "stable_count": 0,
+            "reference_mass": None,
+        }
+        while True:
+            half_width = float(checkpoint["half_width"])
+            window_index = int(checkpoint["window_index"])
+            level = int(checkpoint["next_density_level"])
+            fit = self._fit_level(edge, half_width, level, window_index)
+            mass = fit["mass_over_m0"]
+            previous_mass = checkpoint.get("previous_mass")
+            absolute_change, relative_change = self._change(mass, previous_mass)
+            stable_count = int(checkpoint.get("stable_count", 0))
+            if level > 0 and fit["valid"] and self._is_close(mass, previous_mass):
+                stable_count += 1
+            elif level > 0:
+                stable_count = 0
+            fit["absolute_change_over_m0"] = absolute_change
+            fit["relative_change"] = relative_change
+            fit["stable_count"] = int(stable_count)
+            fit["window_change_over_m0"] = None
+            history.append(fit)
+            log.info(
+                "effective mass %s: window=%d, density=%d, points=%d, estimate=%s m0.",
+                label, window_index, level, fit["n_points"],
+                f"{mass:.6g}" if mass is not None else "unresolved",
+            )
+
+            terminal = None
+            shrink = False
+            if not fit["valid"]:
+                if fit["reason"] == "wrong_curvature_sign" and window_index < _MAX_WINDOW_REFINEMENTS:
+                    shrink = True
+                else:
+                    terminal = fit["reason"] or "invalid_curvature"
+            elif stable_count >= 2:
+                reference_mass = checkpoint.get("reference_mass")
+                if reference_mass is None:
+                    shrink = True
+                else:
+                    window_change, _ = self._change(mass, reference_mass)
+                    fit["window_change_over_m0"] = window_change
+                    if self._is_close(mass, reference_mass):
+                        terminal = "converged"
+                    elif window_index < _MAX_WINDOW_REFINEMENTS:
+                        shrink = True
+                    else:
+                        terminal = "not_converged"
+            elif level >= int(self.options["max_refinements"]):
+                terminal = "not_converged"
+
+            if terminal is not None:
+                result = self._terminal_result(label, edge, fit, history, terminal)
+                self._edge_states[label] = {"result": result, "history": history}
+                self._persist_state("partially_converged")
+                return result
+
+            if shrink:
+                checkpoint = {
+                    "half_width": half_width / 2.0,
+                    "window_index": window_index + 1,
+                    "next_density_level": 0,
+                    "previous_mass": None,
+                    "stable_count": 0,
+                    "reference_mass": mass,
+                }
+            else:
+                checkpoint = {
+                    "half_width": half_width,
+                    "window_index": window_index,
+                    "next_density_level": level + 1,
+                    "previous_mass": mass,
+                    "stable_count": stable_count,
+                    "reference_mass": checkpoint.get("reference_mass"),
+                }
+            self._edge_states[label] = {"checkpoint": checkpoint, "history": history}
+            self._persist_state("running")
+
+    def _save_outputs(self, result):
+        if self.results_path is None:
+            return
+        self.results_path.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(self.results_path / "effective_mass.json", result)
+        with (self.results_path / "history.csv").open("w", newline="", encoding="utf-8") as stream:
+            fields = [
+                "carrier", "window_index", "density_level", "half_width_fractional",
+                "n_points", "mass_over_m0", "curvature_eV_A2", "absolute_change_over_m0",
+                "relative_change", "window_change_over_m0", "fit_residual_eV", "status",
+            ]
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            for label in ("electron", "hole"):
+                edge = result.get(label) or {}
+                for item in edge.get("history", []):
+                    writer.writerow({
+                        "carrier": label,
+                        "window_index": item["window_index"],
+                        "density_level": item["density_level"],
+                        "half_width_fractional": item["half_width_fractional"],
+                        "n_points": item["n_points"],
+                        "mass_over_m0": item["mass_over_m0"],
+                        "curvature_eV_A2": item["curvature_eV_A2"],
+                        "absolute_change_over_m0": item.get("absolute_change_over_m0"),
+                        "relative_change": item.get("relative_change"),
+                        "window_change_over_m0": item.get("window_change_over_m0"),
+                        "fit_residual_eV": item["fit_residual_eV"],
+                        "status": item.get("reason") or "valid",
+                    })
+        rows = []
+        for label_index, label in enumerate(("electron", "hole")):
+            edge = result.get(label) or {}
+            for item in edge.get("history", []):
+                for sample in item["samples"]:
+                    rows.append([
+                        label_index, item["window_index"], item["density_level"],
+                        sample["offset_fractional"], sample["coordinate_fractional"],
+                        sample["energy_eV"], sample["allowance_eV"],
+                    ])
+        array = np.asarray(rows, dtype=float)
+        if not rows:
+            array = np.empty((0, 7), dtype=float)
+        np.savez_compressed(
+            self.results_path / "local_samples.npz",
+            samples=array,
+            columns=np.asarray([
+                "carrier_index", "window_index", "density_level", "offset_fractional",
+                "coordinate_fractional", "energy_eV", "allowance_eV",
+            ]),
+        )
+        if self.plot:
+            self._plot_outputs(result)
+
+    def _plot_outputs(self, result):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        figure = Figure(figsize=(9, 4.5), dpi=150)
+        FigureCanvasAgg(figure)
+        for index, label in enumerate(("electron", "hole"), start=1):
+            axis = figure.add_subplot(1, 2, index)
+            edge = result.get(label) or {}
+            history = edge.get("history", [])
+            if not history:
+                axis.set_title(f"{label}: unavailable")
+                continue
+            fit = history[-1]
+            samples = fit["samples"]
+            x = np.asarray([item["offset_fractional"] for item in samples]) * self.reciprocal_norm
+            y = np.asarray([item["energy_eV"] for item in samples]) - edge["edge_energy_eV"]
+            axis.plot(x, y, "o", markersize=3, label="sampled")
+            coefficients = fit["fit_coefficients"]
+            dense_x = np.linspace(float(np.min(x)), float(np.max(x)), 200)
+            dense_y = (
+                coefficients[0] + coefficients[1] * dense_x
+                + 0.5 * coefficients[2] * dense_x ** 2 - edge["edge_energy_eV"]
+            )
+            axis.plot(dense_x, dense_y, "-", label="quadratic fit")
+            mass = edge.get("mass_over_m0") if edge.get("converged") else edge.get("last_estimate_over_m0")
+            axis.set_title(f"{label}: " + (f"{mass:.4g} m0" if mass is not None else edge.get("status", "unresolved")))
+            axis.set_xlabel("q relative to band edge (Å$^{-1}$)")
+            axis.set_ylabel("Energy relative to edge (eV)")
+            axis.legend(fontsize=8)
+        figure.tight_layout()
+        figure.savefig(self.results_path / "fit.png")
+
+    def compute(self):
+        """Compute electron and hole effective masses from converged band edges.
+
+        Returns:
+            dict: Mass estimates, curvature diagnostics, convergence status, and
+            local fitting histories.
+
+        Raises:
+            BandGapNotConvergedError: If the source bandgap or cache is not ready.
+            ValueError: If restored state or structural metadata is inconsistent.
+        """
+        if self.inspection is not None and not self.inspection.ready:
+            messages = "; ".join(self.inspection.messages) or self.inspection.stage
+            raise BandGapNotConvergedError(messages)
+        if not self.bandgap_result.get("converged", False):
+            raise BandGapNotConvergedError("Bandgap convergence is required before effective-mass calculation.")
+        if self.bandgap_result.get("structure_mode") != "periodic":
+            return self._not_applicable("Effective mass requires a periodic band structure.")
+        if self.bandgap_result.get("gap_status") != "positive_gap":
+            return self._not_applicable("Electron and hole masses require a converged positive bandgap.")
+
+        self._load_resume_state()
+        try:
+            from threadpoolctl import threadpool_limits
+        except ImportError:
+            threadpool_limits = None
+        results = {}
+        with threadpool_limits(limits=1) if threadpool_limits is not None else contextlib.nullcontext():
+            for label in ("electron", "hole"):
+                saved = self._edge_states.get(label, {})
+                if (saved.get("result") or {}).get("converged"):
+                    results[label] = dict(saved["result"])
+                    results[label]["history"] = saved.get("history", [])
+                    continue
+                self._ensure_evaluator()
+                results[label] = self._compute_edge(label)
+
+        statuses = [results[label]["status"] for label in ("electron", "hole")]
+        converged = all(status == "converged" for status in statuses)
+        if converged:
+            status = "converged"
+        elif any(status == "converged" for status in statuses):
+            status = "partially_converged"
+        else:
+            status = "not_converged"
+        result = {
+            "algorithm_version": _ALGORITHM_VERSION,
+            "status": status,
+            "converged": converged,
+            "direction": "periodic_axis_reciprocal",
+            "periodic_axis": int(self.axis),
+            "reciprocal_vector_inv_angstrom": self.reciprocal_vector.tolist(),
+            "bandgap_result_identity": self._bandgap_identity,
+            "options": self.options,
+            "electron": results["electron"],
+            "hole": results["hole"],
+            "warnings": [
+                "Effective masses are directional scalar curvatures of the selected ordered bands, not a general effective-mass tensor.",
+                "Dense-solver zero allowances do not constitute certified zero eigenvalue errors.",
+                "Mass allowances are linearized propagations of eigenvalue allowances, not certified bounds.",
+            ],
+        }
+        if self._session is not None:
+            result["spectrum_cache"] = dict(self._session.cache_counts)
+        self._persist_state(status)
+        self._save_outputs(result)
+        return result

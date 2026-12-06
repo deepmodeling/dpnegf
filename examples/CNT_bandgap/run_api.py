@@ -7,7 +7,7 @@ spectra are reused: no model build and no re-solve happens for cached points.
 
 from pathlib import Path
 
-from dpnegf.runner.cal_bandgap import BandGapCalculator
+from dpnegf.runner.band import BandGapCalculator
 
 HERE = Path(__file__).resolve().parent
 CHECKPOINT = HERE / "nnenv.cnt.pth"
@@ -24,6 +24,8 @@ calculator = BandGapCalculator(
         "structure_options": {"mode": "periodic", "pbc": [False, False, True]},
         "occupation_options": {"nel_atom": {"C": 4.0}},
         "solver_options": {"method": "shift-invert", "energy_shift": None},
+        "output_options": {"effective_mass": True, "plot": True},
+        "effective_mass_options": {"max_refinements": 4},
         "cache_options": {"path": str(CACHE)},
     },
     results_path=str(HERE / "output_api/results"),
@@ -37,6 +39,12 @@ print(f"VBM              : {result['vbm_eV']:.4f} eV at k={result['vbm_k_fractio
 print(f"CBM              : {result['cbm_eV']:.4f} eV at k={result['cbm_k_fractional']}")
 print(f"converged        : {result['converged']} (tol {result['requested_resolution_eV']} eV)")
 print(f"solver           : {result['solver']}")
+mass = result["effective_mass"]
+print(f"effective mass   : {mass['status']}")
+for carrier in ("electron", "hole"):
+    item = mass.get(carrier)
+    if item and item.get("converged"):
+        print(f"  {carrier:8s}     : {item['mass_over_m0']:.6g} m0")
 print(f"H/S cache hit    : {result['cache']['hit']} "
       f"(spectrum hits {result['cache']['spectrum_hits']}, misses {result['cache']['spectrum_misses']})")
 print("k convergence    :")
