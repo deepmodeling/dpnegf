@@ -93,8 +93,8 @@ class BandGapCalculator:
     """Calculate a finite HOMO-LUMO gap or one-dimensional periodic gap.
 
     Parameters follow the `cal_bandgap` task schema. The checkpoint is loaded
-    on cache misses and for exact content verification after provenance
-    mismatches.
+    on cache misses and for tolerance-based content verification after
+    provenance mismatches.
     """
 
     def __init__(
@@ -378,7 +378,7 @@ class BandGapCalculator:
             return None
 
     def _load_cached_block_candidate(self, cache_path):
-        """Read a provenance-mismatched cache for exact H/S comparison.
+        """Read a provenance-mismatched cache for tolerant H/S comparison.
 
         Args:
             cache_path (pathlib.Path): Candidate H/S cache.
@@ -972,11 +972,14 @@ class BandGapCalculator:
             log.info("cal_bandgap: running DeePTB inference once for the full structure.")
             h_blocks, s_blocks, atom_norbs, model_metadata = self._predict_blocks(self._atoms)
             if candidate is not None:
-                from dpnegf.band.bandgap_cache import hs_blocks_exactly_equal
+                from dpnegf.band.bandgap_cache import (
+                    _HS_CACHE_ABS_TOL,
+                    hs_blocks_within_tolerance,
+                )
 
                 cached_key, cached_data, older_keys = candidate
                 cached_h, cached_s = cached_data[0], cached_data[1]
-                if hs_blocks_exactly_equal(h_blocks, s_blocks, cached_h, cached_s):
+                if hs_blocks_within_tolerance(h_blocks, s_blocks, cached_h, cached_s):
                     content_hit = True
                     aliases = list(dict.fromkeys([cached_key, *older_keys]))
                     aliases = [key for key in aliases if key != cache_key]
@@ -993,8 +996,10 @@ class BandGapCalculator:
                             key for key in older_keys if key != cached_key
                         ]
                     log.info(
-                        "cal_bandgap: inferred H/S exactly matches cached blocks; "
-                        "reusing compatible spectra despite the provenance mismatch.",
+                        "cal_bandgap: inferred H/S matches cached blocks within "
+                        "absolute tolerance %.1g eV; reusing compatible spectra "
+                        "despite the provenance mismatch.",
+                        _HS_CACHE_ABS_TOL,
                     )
             if content_hit:
                 cache_status = "content_verified"

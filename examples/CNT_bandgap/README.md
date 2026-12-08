@@ -107,9 +107,10 @@ converged VBM and CBM and therefore increases the runtime. Reruns hit the
 two-level cache (`output_cli/results/hs_blocks.npz` plus per-k spectra) and
 skip both the model build and already solved k points. If provenance changes
 (for example after a package-version change), the calculator performs one
-current inference and compares every real-space H/S block exactly. Exact H/S
-equality permits legacy spectra to be reused and migrated to the current cache
-identity; any H or S difference disables legacy-spectrum reuse.
+current inference and compares every real-space H/S block with an absolute
+tolerance of `5e-5`. A maximum H/S absolute difference below this threshold
+permits legacy spectra to be reused and migrated to the current cache identity;
+a difference at or above the threshold disables legacy-spectrum reuse.
 
 The log reports the resolved spectrum solver and orbital count, then tracks
 the adaptive k search level by level — grid size, gap, band-edge and gap

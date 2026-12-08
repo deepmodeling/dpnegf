@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 _CACHE_VERSION = 2
 _ALGORITHM_VERSION = "realspace-blocks-v3"
 _BANDGAP_STATE_VERSION = 1
+_HS_CACHE_ABS_TOL = 5e-5
 
 
 def _json_fingerprint(value) -> str:
@@ -121,8 +122,8 @@ def load_hs_blocks(cache_path, expected_key=None):
     return h_blocks, s_blocks, norbs, model_metadata
 
 
-def hs_blocks_exactly_equal(current_h, current_s, cached_h, cached_s):
-    """Compare two real-space H/S block collections without tolerances.
+def hs_blocks_within_tolerance(current_h, current_s, cached_h, cached_s):
+    """Compare real-space H/S blocks using the cache absolute tolerance.
 
     Args:
         current_h (dict): Newly inferred Hamiltonian blocks.
@@ -131,8 +132,8 @@ def hs_blocks_exactly_equal(current_h, current_s, cached_h, cached_s):
         cached_s (dict, optional): Cached overlap blocks.
 
     Returns:
-        bool: Whether block keys, shapes, dtypes, and all H/S values are exactly
-        identical. Missing overlap blocks must match on both sides.
+        bool: Whether block keys, shapes, dtypes, and overlap presence match,
+        and every H/S value differs by less than 5e-5 eV.
     """
     if (current_s is None) != (cached_s is None):
         return False
@@ -147,7 +148,7 @@ def hs_blocks_exactly_equal(current_h, current_s, cached_h, cached_s):
             right = np.asarray(second[key])
             if left.shape != right.shape or left.dtype != right.dtype:
                 return False
-            if not np.array_equal(left, right):
+            if not np.all(np.abs(left - right) < _HS_CACHE_ABS_TOL):
                 return False
         return True
 

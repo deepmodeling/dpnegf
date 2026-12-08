@@ -14,7 +14,7 @@ from scipy import sparse
 
 import dpnegf.band.spectrum as spectrum_module
 import dpnegf.runner.band as band_module
-from dpnegf.band.bandgap_cache import hs_blocks_exactly_equal
+from dpnegf.band.bandgap_cache import hs_blocks_within_tolerance
 from dpnegf.runner.band import (
     BandGapCalculator,
     _checked_superlu_negative_count,
@@ -630,21 +630,22 @@ def test_local_refine_targets_only_candidate_bands(monkeypatch):
     assert conduction == pytest.approx(1.0, abs=1e-8)
 
 
-def test_hs_exact_comparison_requires_identical_h_and_s_blocks():
-    h = {"0_0_0_0_0": np.asarray([[1.0, 0.0], [0.0, 2.0]])}
-    s = {"0_0_0_0_0": np.asarray([[1.0, 0.0], [0.0, 1.0]])}
-    assert hs_blocks_exactly_equal(h, s, h.copy(), s.copy())
-    assert not hs_blocks_exactly_equal(h, None, h.copy(), s.copy())
-    changed_h = {"0_0_0_0_0": h["0_0_0_0_0"].copy()}
-    changed_h["0_0_0_0_0"][0, 0] += 1e-14
-    assert not hs_blocks_exactly_equal(h, s, changed_h, s.copy())
-    changed_s = {"0_0_0_0_0": s["0_0_0_0_0"].copy()}
-    changed_s["0_0_0_0_0"][0, 0] += 1e-14
-    assert not hs_blocks_exactly_equal(h, s, h.copy(), changed_s)
-    assert hs_blocks_exactly_equal(h, s, h.copy(), s.copy())
+def test_hs_comparison_uses_five_e_minus_five_absolute_tolerance():
+    key = "0_0_0_0_0"
+    h = {key: np.zeros((1, 1), dtype=np.float64)}
+    s = {key: np.zeros((1, 1), dtype=np.float64)}
+    assert hs_blocks_within_tolerance(h, s, h.copy(), s.copy())
+    assert not hs_blocks_within_tolerance(h, None, h.copy(), s.copy())
+    assert hs_blocks_within_tolerance(h, s, {key: np.asarray([[4.9e-5]])}, s)
+    assert not hs_blocks_within_tolerance(h, s, {key: np.asarray([[5e-5]])}, s)
+    assert not hs_blocks_within_tolerance(h, s, {key: np.asarray([[5.1e-5]])}, s)
+    assert hs_blocks_within_tolerance(h, s, h, {key: np.asarray([[4.9e-5]])})
+    assert not hs_blocks_within_tolerance(h, s, h, {key: np.asarray([[5.1e-5]])})
+    assert not hs_blocks_within_tolerance(h, s, {key: np.zeros((2, 1))}, s)
+    assert not hs_blocks_within_tolerance(h, s, {key: np.zeros((1, 1), dtype=np.float32)}, s)
 
 
-def test_provenance_mismatch_exact_hs_reuses_and_migrates_spectra(tmp_path):
+def test_provenance_mismatch_near_hs_reuses_and_migrates_spectra(tmp_path):
     pytest.importorskip("dptb")
     results = tmp_path / "results"
 
@@ -660,6 +661,11 @@ def test_provenance_mismatch_exact_hs_reuses_and_migrates_spectra(tmp_path):
     assert first["cache"]["status"] == "miss"
     assert first["cache"]["spectrum_misses"] == 1
     cache_path = results / "hs_blocks.npz"
+    with np.load(cache_path, allow_pickle=False) as archive:
+        arrays = {key: np.array(archive[key], copy=True) for key in archive.files}
+    arrays["h_0"][0, 0] += 4e-5
+    with cache_path.open("wb") as stream:
+        np.savez_compressed(stream, **arrays)
 
     original_version = band_module._package_version
 
