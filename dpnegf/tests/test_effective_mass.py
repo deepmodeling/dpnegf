@@ -10,14 +10,18 @@ import numpy as np
 import pytest
 
 from dpnegf.band.bandgap_cache import (
+    BandGapCacheInspection,
     BandGapCacheInspector,
     BandGapEvaluationSession,
+    bandgap_result_identity,
     _save_cached_spectrum,
     _spectrum_identity,
+    _json_fingerprint,
 )
 from dpnegf.band.effective_mass import (
     BandGapNotConvergedError,
     EffectiveMassCalculator,
+    _ALGORITHM_VERSION,
     _MASS_CONSTANT_EV_A2,
 )
 from dpnegf.runner.band import BandGapCalculator
@@ -76,7 +80,7 @@ def test_quadratic_bands_recover_electron_and_hole_masses():
     result = EffectiveMassCalculator(
         _result(),
         _quadratic_evaluator(),
-        options={"initial_half_width": 0.05},
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
     ).compute()
 
     assert result["status"] == "converged"
@@ -86,11 +90,95 @@ def test_quadratic_bands_recover_electron_and_hole_masses():
     assert [item["density_level"] for item in result["electron"]["history"]] == [0, 1, 2, 0, 1, 2]
 
 
+def test_adaptive_quadratic_uses_fewer_local_samples():
+    base = _quadratic_evaluator()
+    coordinates = []
+
+    def evaluate(coordinate, source="effective_mass"):
+        coordinates.append(round(float(coordinate), 12))
+        return base(coordinate, source)
+
+    result = EffectiveMassCalculator(
+        _result(), evaluate,
+        options={"initial_half_width": 0.05},
+    ).compute()
+
+    assert result["status"] == "converged"
+    for label, center in (("electron", 0.4), ("hole", 0.2)):
+        item = result[label]
+        unique = {x for x in coordinates if abs(x - center) <= 0.050000000001}
+        assert len(unique) == 7
+        assert [entry["window_index"] for entry in item["history"]] == [0, 1]
+        assert all(entry["n_points"] == 5 for entry in item["history"])
+    assert result["electron"]["mass_over_m0"] == pytest.approx(_MASS_CONSTANT_EV_A2 / 4.0)
+    assert result["hole"]["mass_over_m0"] == pytest.approx(_MASS_CONSTANT_EV_A2 / 2.0)
+
+
+def test_adaptive_reuses_nonuniform_bandgap_sample_pool():
+    result = _result()
+    base = _quadratic_evaluator()
+    coordinates = set()
+    spectra = []
+    for center in (0.2, 0.4):
+        for offset in (-0.05, -0.025, -0.0125, 0.0, 0.0125, 0.025, 0.05):
+            shifted = offset + (0.0004 if offset > 0 else -0.0004 if offset < 0 else 0.0)
+            coordinate = round(center + shifted, 12)
+            coordinates.add(coordinate)
+    for coordinate in sorted(coordinates):
+        spectrum = base(coordinate)["spectrum"]
+        spectra.append({
+            "k_fractional": [0.0, 0.0, coordinate],
+            "band_indices": [1, 2],
+            "eigenvalues_eV": [spectrum[1][0], spectrum[2][0]],
+            "band_allowances_eV": [0.0, 0.0],
+        })
+    result["k_spectra"] = spectra
+    calls = []
+
+    def evaluate(coordinate, source="effective_mass"):
+        calls.append(round(float(coordinate), 12))
+        return base(coordinate, source)
+
+    mass = EffectiveMassCalculator(
+        result, evaluate,
+        options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
+    ).compute()
+
+    assert mass["status"] == "converged"
+    assert set(calls).issubset(coordinates)
+    assert mass["electron"]["mass_over_m0"] == pytest.approx(_MASS_CONSTANT_EV_A2 / 4.0)
+    assert mass["hole"]["mass_over_m0"] == pytest.approx(_MASS_CONSTANT_EV_A2 / 2.0)
+
+
+def test_adaptive_nonparabolic_window_refinement_improves_mass():
+    exact_mass = _MASS_CONSTANT_EV_A2 / 4.0
+    result = EffectiveMassCalculator(
+        _result(), _quadratic_evaluator(quartic=20.0),
+        options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
+    ).compute()
+
+    history = result["electron"]["history"]
+    assert result["electron"]["status"] == "converged"
+    assert result["electron"]["fit_window_index"] >= 1
+    assert abs(result["electron"]["mass_over_m0"] - exact_mass) < abs(history[0]["mass_over_m0"] - exact_mass)
+
+
+def test_adaptive_flat_bands_fall_back_to_nested_diagnosis():
+    result = EffectiveMassCalculator(
+        _result(),
+        _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
+        options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
+    ).compute()
+
+    assert result["electron"]["status"] == "unresolved_curvature"
+    assert result["hole"]["status"] == "unresolved_curvature"
+
+
 def test_gamma_and_zone_boundary_use_symmetry_without_leaving_half_bz():
     evaluate = _quadratic_evaluator(vbm=0.0, cbm=0.5)
     result = EffectiveMassCalculator(
         _result(vbm=0.0, cbm=0.5), evaluate,
-        options={"initial_half_width": 0.05},
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
     ).compute()
 
     assert result["converged"] is True
@@ -104,7 +192,7 @@ def test_nonorthogonal_cell_converts_fractional_offsets_to_inverse_angstrom():
     result = EffectiveMassCalculator(
         _result(cell=cell),
         _quadratic_evaluator(reciprocal_norm=reciprocal_norm),
-        options={"initial_half_width": 0.05},
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
     ).compute()
 
     assert result["reciprocal_vector_inv_angstrom"] == pytest.approx([0.0, 0.0, reciprocal_norm])
@@ -121,6 +209,7 @@ def test_window_refinement_improves_nonparabolic_curvature():
             "initial_half_width": 0.05,
             "relative_tol": 0.1,
             "absolute_tol": 0.02,
+            "sampling_strategy": "nested",
         },
     ).compute()
 
@@ -136,7 +225,7 @@ def test_flat_bands_stop_as_unresolved_instead_of_infinite_refinement():
     result = EffectiveMassCalculator(
         _result(),
         _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
-        options={"initial_half_width": 0.05},
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
     ).compute()
 
     assert result["status"] == "not_converged"
@@ -158,7 +247,7 @@ def test_effective_mass_state_resumes_at_next_committed_density_level(tmp_path):
     with pytest.raises(RuntimeError, match="interrupted"):
         EffectiveMassCalculator(
             _result(), interrupted,
-            options={"initial_half_width": 0.05},
+            options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
             results_path=tmp_path,
         ).compute()
     state = json.loads((tmp_path / "state.json").read_text())
@@ -167,7 +256,7 @@ def test_effective_mass_state_resumes_at_next_committed_density_level(tmp_path):
 
     result = EffectiveMassCalculator(
         _result(), evaluate,
-        options={"initial_half_width": 0.05},
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
         results_path=tmp_path,
     ).compute()
     assert result["converged"] is True
@@ -180,10 +269,15 @@ def test_effective_mass_state_resumes_at_next_committed_density_level(tmp_path):
 def test_converged_edge_is_not_recomputed_when_other_edge_resumes(tmp_path):
     first = EffectiveMassCalculator(
         _result(), _quadratic_evaluator(),
-        options={"initial_half_width": 0.05}, results_path=tmp_path,
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"}, results_path=tmp_path,
     ).compute()
     assert first["converged"] is True
     state = json.loads((tmp_path / "state.json").read_text())
+    legacy_options = {key: value for key, value in state["options"].items() if key != "sampling_strategy"}
+    state["options_identity"] = _json_fingerprint({
+        "algorithm_version": _ALGORITHM_VERSION,
+        "options": legacy_options,
+    })
     del state["edges"]["hole"]
     (tmp_path / "state.json").write_text(json.dumps(state))
 
@@ -195,11 +289,39 @@ def test_converged_edge_is_not_recomputed_when_other_edge_resumes(tmp_path):
 
     second = EffectiveMassCalculator(
         _result(), recording,
-        options={"initial_half_width": 0.05}, results_path=tmp_path,
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"}, results_path=tmp_path,
     ).compute()
     assert second["converged"] is True
     assert coordinates
     assert all(abs(coordinate - 0.2) <= 0.051 for coordinate in coordinates)
+
+
+def test_adaptive_bands_pool_requires_result_identity(tmp_path):
+    result = _result()
+    inspection = BandGapCacheInspection(
+        stage="bandgap_converged", ready=True,
+        output_dir=tmp_path.parent, results_dir=tmp_path,
+        bandgap_result=result,
+    )
+    path = tmp_path / "bands.npz"
+
+    def write(identity):
+        np.savez_compressed(
+            path,
+            kpoints_fractional=np.asarray([[0.0, 0.0, 0.2]]),
+            band_indices=np.asarray([1, 2]),
+            eigenvalues_eV=np.asarray([[0.0, 1.0]]),
+            eigenvalue_allowances_eV=np.zeros((1, 2)),
+            metadata=np.asarray(json.dumps({"bandgap_result_identity": identity})),
+        )
+
+    write(bandgap_result_identity(result))
+    calculator = EffectiveMassCalculator(result, inspection=inspection)
+    assert len(calculator._seeded_spectrum_records()) == 1
+
+    write("stale-result")
+    calculator = EffectiveMassCalculator(result, inspection=inspection)
+    assert calculator._seeded_spectrum_records() == []
 
 
 def test_cache_inspection_rejects_unconverged_bandgap(tmp_path):
@@ -237,7 +359,7 @@ def test_finite_structure_returns_not_applicable_without_evaluator(tmp_path):
 def test_periodic_mass_and_standalone_cache_resume_without_model(tmp_path):
     pytest.importorskip("dptb")
     results = tmp_path / "results"
-    options = {"initial_half_width": 0.05, "max_refinements": 2}
+    options = {"initial_half_width": 0.05, "max_refinements": 2, "sampling_strategy": "nested"}
     result = BandGapCalculator(
         structure=str(HBN_STRUCTURE),
         checkpoint=str(HBN_CHECKPOINT),

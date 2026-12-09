@@ -25,7 +25,7 @@ calculator = BandGapCalculator(
         "occupation_options": {"nel_atom": {"C": 4.0}},
         "solver_options": {"method": "shift-invert", "energy_shift": None},
         "output_options": {"effective_mass": True, "plot": True},
-        "effective_mass_options": {"max_refinements": 4},
+        "effective_mass_options": {"max_refinements": 4, "sampling_strategy": "adaptive"},
         "cache_options": {"path": str(CACHE)},
     },
     results_path=str(HERE / "output_api/results"),

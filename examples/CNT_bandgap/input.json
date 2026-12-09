@@ -40,7 +40,8 @@
       "absolute_tol": 0.01,
       "position_tol": 1e-05,
       "initial_half_width": null,
-      "max_refinements": 4
+      "max_refinements": 4,
+      "sampling_strategy": "adaptive"
     },
     "cache_options": {
       "use_saved": true,
