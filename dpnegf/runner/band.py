@@ -165,6 +165,7 @@ class BandGapCalculator:
         for key, value in {
             "relative_tol": 0.05, "absolute_tol": 0.01, "position_tol": 1e-5,
             "initial_half_width": None, "max_refinements": 4,
+            "sampling_strategy": "adaptive",
         }.items():
             self.effective_mass_options.setdefault(key, value)
         self.cache_options.setdefault("use_saved", True)
@@ -717,6 +718,48 @@ class BandGapCalculator:
             "numerical_allowance_eV": float(uncertainty),
         }
 
+    def _refine_extrema_quadratic(self, evaluations, evaluate, occupied, xatol=1e-5):
+        for band_rank, sign, better in (
+            (occupied, -1.0, max), (occupied + 1, 1.0, min),
+        ):
+            converged = False
+            for _ in range(3):
+                points = sorted(evaluations)
+                if len(points) < 3:
+                    return False
+                energies = [evaluations[x]["spectrum"][band_rank][0] for x in points]
+                index = int(np.argmax(energies) if better is max else np.argmin(energies))
+                center = points[index]
+                nearest = sorted(points, key=lambda x: abs(x - center))[:5]
+                offsets = np.asarray([x - center for x in nearest], dtype=float)
+                values = np.asarray([
+                    evaluations[x]["spectrum"][band_rank][0] for x in nearest
+                ])
+                design = np.column_stack((np.ones(len(offsets)), offsets, 0.5 * offsets ** 2))
+                if np.linalg.matrix_rank(design) < 3:
+                    return False
+                coefficients, _, _, _ = np.linalg.lstsq(design, values, rcond=None)
+                curvature = float(coefficients[2])
+                if not math.isfinite(curvature) or sign * curvature <= 0.0:
+                    return False
+                offset = float(-coefficients[1] / curvature)
+                if (
+                    not math.isfinite(offset)
+                    or offset < float(np.min(offsets)) - 1e-12
+                    or offset > float(np.max(offsets)) + 1e-12
+                ):
+                    return False
+                coordinate = center + offset
+                if not -1e-12 <= coordinate <= 0.5 + 1e-12:
+                    return False
+                evaluate(float(np.clip(coordinate, 0.0, 0.5)))
+                if abs(offset) <= xatol:
+                    converged = True
+                    break
+            if not converged:
+                return False
+        return True
+
     def _refine_extrema(self, evaluations, evaluate, occupied, xatol=1e-5):
         points = sorted(evaluations)
         if len(points) < 2:
@@ -799,7 +842,19 @@ class BandGapCalculator:
         if self.k_options["local_refine"] or mass_enabled:
             old_edges = self._band_edges(self._evaluations, occupied)
             position_tol = getattr(self, "effective_mass_options", {}).get("position_tol", 1e-5)
-            self._refine_extrema(self._evaluations, evaluate, occupied, xatol=position_tol)
+            adaptive = (
+                mass_enabled
+                and getattr(self, "effective_mass_options", {}).get("sampling_strategy", "adaptive") == "adaptive"
+            )
+            refined = False
+            if adaptive:
+                refined = self._refine_extrema_quadratic(
+                    self._evaluations, evaluate, occupied, xatol=position_tol,
+                )
+                if not refined:
+                    log.info("cal_bandgap: adaptive band-edge refinement failed; falling back to bounded search.")
+            if not adaptive or not refined:
+                self._refine_extrema(self._evaluations, evaluate, occupied, xatol=position_tol)
             new_edges = self._band_edges(self._evaluations, occupied)
             if convergence:
                 convergence[-1]["local_refinement_change_eV"] = float(max(
@@ -839,10 +894,17 @@ class BandGapCalculator:
         kpoints = np.zeros((len(k_values), 3), dtype=float)
         if result["structure_mode"] == "periodic":
             kpoints[:, result["periodic_axis"]] = k_values
+        from dpnegf.band.bandgap_cache import bandgap_result_identity
+
+        bands_metadata = {
+            "schema_version": 1,
+            "bandgap_result_identity": bandgap_result_identity(result),
+        }
         np.savez_compressed(
             self.results_path / "bands.npz", kpoints_fractional=kpoints,
             band_indices=np.asarray(ranks, dtype=int), eigenvalues_eV=eigenvalues,
             eigenvalue_allowances_eV=eigenvalue_allowances,
+            metadata=np.asarray(json.dumps(bands_metadata, sort_keys=True)),
         )
         with (self.results_path / "bands.csv").open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)

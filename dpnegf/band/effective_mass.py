@@ -60,6 +60,7 @@ class EffectiveMassCalculator:
             "position_tol": 1e-5,
             "initial_half_width": None,
             "max_refinements": 4,
+            "sampling_strategy": "adaptive",
         }.items():
             self.options.setdefault(key, value)
         self._validate_options()
@@ -68,11 +69,19 @@ class EffectiveMassCalculator:
         self.inspection = inspection
         self._session = None
         self._edge_states = {}
+        self._adaptive_pools = {}
+        self._seeded_spectra = None
         self._state_loaded = False
         self._bandgap_identity = bandgap_result_identity(bandgap_result)
         self._options_identity = _json_fingerprint({
             "algorithm_version": _ALGORITHM_VERSION,
             "options": self.options,
+        })
+        legacy_options = dict(self.options)
+        legacy_options.pop("sampling_strategy", None)
+        self._legacy_options_identity = _json_fingerprint({
+            "algorithm_version": _ALGORITHM_VERSION,
+            "options": legacy_options,
         })
         self.axis = bandgap_result.get("periodic_axis")
         self.reciprocal_vector = self._reciprocal_vector()
@@ -161,6 +170,8 @@ class EffectiveMassCalculator:
             value = self.options[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"effective_mass_options.{key} must be finite and positive.")
+        if self.options["sampling_strategy"] not in ("nested", "adaptive"):
+            raise ValueError("effective_mass_options.sampling_strategy must be 'nested' or 'adaptive'.")
         half_width = self.options["initial_half_width"]
         if half_width is not None and (
             isinstance(half_width, bool) or not isinstance(half_width, (int, float))
@@ -198,10 +209,10 @@ class EffectiveMassCalculator:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Could not read effective-mass state {path}: {exc}") from exc
-        if (
-            payload.get("bandgap_result_identity") != self._bandgap_identity
-            or payload.get("options_identity") != self._options_identity
-        ):
+        options_match = payload.get("options_identity") == self._options_identity
+        if self.options["sampling_strategy"] == "nested":
+            options_match = options_match or payload.get("options_identity") == self._legacy_options_identity
+        if payload.get("bandgap_result_identity") != self._bandgap_identity or not options_match:
             log.info("Ignoring effective-mass state with a different bandgap result or options.")
             return
         self._edge_states = payload.get("edges", {})
@@ -281,20 +292,8 @@ class EffectiveMassCalculator:
             return "degenerate_edge"
         return None
 
-    def _fit_level(self, edge, half_width, density_level, window_index):
-        intervals = 4 * 2 ** int(density_level)
-        offsets = np.linspace(-half_width, half_width, intervals + 1)
-        samples = []
-        for offset in offsets:
-            coordinate = self._mapped_coordinate(edge["center"], float(offset))
-            item = self._evaluate(coordinate, source="effective_mass")
-            energy, allowance = item["spectrum"][edge["rank"]]
-            samples.append({
-                "offset_fractional": float(offset),
-                "coordinate_fractional": float(coordinate),
-                "energy_eV": float(energy),
-                "allowance_eV": float(allowance),
-            })
+    def _make_fit(self, edge, half_width, density_level, window_index, samples,
+                  sampling_strategy="nested"):
         q = np.asarray([item["offset_fractional"] for item in samples]) * self.reciprocal_norm
         energies = np.asarray([item["energy_eV"] for item in samples])
         allowances = np.asarray([item["allowance_eV"] for item in samples])
@@ -330,6 +329,7 @@ class EffectiveMassCalculator:
             "window_index": int(window_index),
             "density_level": int(density_level),
             "half_width_fractional": float(half_width),
+            "sampling_strategy": sampling_strategy,
             "n_points": len(samples),
             "mass_over_m0": mass,
             "curvature_eV_A2": curvature,
@@ -342,6 +342,24 @@ class EffectiveMassCalculator:
             "reason": reason,
             "samples": samples,
         }
+
+    def _fit_level(self, edge, half_width, density_level, window_index):
+        intervals = 4 * 2 ** int(density_level)
+        offsets = np.linspace(-half_width, half_width, intervals + 1)
+        samples = []
+        for offset in offsets:
+            coordinate = self._mapped_coordinate(edge["center"], float(offset))
+            item = self._evaluate(coordinate, source="effective_mass")
+            energy, allowance = item["spectrum"][edge["rank"]]
+            samples.append({
+                "offset_fractional": float(offset),
+                "coordinate_fractional": float(coordinate),
+                "energy_eV": float(energy),
+                "allowance_eV": float(allowance),
+            })
+        return self._make_fit(
+            edge, half_width, density_level, window_index, samples,
+        )
 
     @staticmethod
     def _change(first, second):
@@ -371,7 +389,231 @@ class EffectiveMassCalculator:
             "history": history,
         }
 
+    def _seeded_spectrum_records(self):
+        if self._seeded_spectra is not None:
+            return self._seeded_spectra
+        records = []
+        spectra = self.bandgap_result.get("k_spectra") or []
+        for item in spectra:
+            coordinate = float(item["k_fractional"][self.axis])
+            spectrum = {
+                int(rank): (float(energy), float(allowance))
+                for rank, energy, allowance in zip(
+                    item["band_indices"], item["eigenvalues_eV"],
+                    item["band_allowances_eV"],
+                )
+            }
+            records.append((coordinate, spectrum))
+        if not records and self.inspection is not None:
+            path = self.inspection.results_dir / "bands.npz"
+            if path.is_file():
+                try:
+                    with np.load(path, allow_pickle=False) as archive:
+                        metadata = json.loads(str(archive["metadata"].item()))
+                        if metadata.get("bandgap_result_identity") != self._bandgap_identity:
+                            raise ValueError("bands.npz does not match the validated bandgap result")
+                        kpoints = np.asarray(archive["kpoints_fractional"], dtype=float)
+                        ranks = np.asarray(archive["band_indices"], dtype=int)
+                        energies = np.asarray(archive["eigenvalues_eV"], dtype=float)
+                        allowances = np.asarray(archive["eigenvalue_allowances_eV"], dtype=float)
+                    for kpoint, values, errors in zip(kpoints, energies, allowances):
+                        records.append((float(kpoint[self.axis]), {
+                            int(rank): (float(energy), float(allowance))
+                            for rank, energy, allowance in zip(ranks, values, errors)
+                        }))
+                except (OSError, KeyError, ValueError) as exc:
+                    log.info("Ignoring unavailable bandgap sample pool %s: %s", path, exc)
+        self._seeded_spectra = records
+        return records
+
+    @staticmethod
+    def _pool_key(sample):
+        return (
+            round(float(sample["offset_fractional"]), 12),
+            round(float(sample["coordinate_fractional"]), 12),
+        )
+
+    def _coordinate_offset(self, center, coordinate):
+        candidates = []
+        for period in (-1, 0, 1):
+            candidates.extend((coordinate + period, -coordinate + period))
+        image = min(candidates, key=lambda value: abs(value - center))
+        return float(image - center)
+
+    def _adaptive_pool(self, label, edge):
+        if label in self._adaptive_pools:
+            return self._adaptive_pools[label]
+        pool = {}
+        for coordinate, spectrum in self._seeded_spectrum_records():
+            if edge["rank"] not in spectrum:
+                continue
+            energy, allowance = spectrum[edge["rank"]]
+            sample = {
+                "offset_fractional": self._coordinate_offset(edge["center"], coordinate),
+                "coordinate_fractional": float(coordinate),
+                "energy_eV": float(energy),
+                "allowance_eV": float(allowance),
+            }
+            pool[self._pool_key(sample)] = sample
+        for sample in (self._edge_states.get(label, {}).get("adaptive_pool") or []):
+            pool[self._pool_key(sample)] = sample
+        self._adaptive_pools[label] = pool
+        return pool
+
+    def _sample_at_offset(self, edge, pool, offset):
+        offset = float(offset)
+        coordinate = self._mapped_coordinate(edge["center"], offset)
+        item = self._evaluate(coordinate, source="effective_mass")
+        energy, allowance = item["spectrum"][edge["rank"]]
+        sample = {
+            "offset_fractional": offset,
+            "coordinate_fractional": float(coordinate),
+            "energy_eV": float(energy),
+            "allowance_eV": float(allowance),
+        }
+        pool[self._pool_key(sample)] = sample
+        return sample
+
+    def _adaptive_samples(self, edge, pool, half_width):
+        targets = np.linspace(-half_width, half_width, 5)
+        selected = []
+        used = set()
+        for target in targets:
+            if abs(target) <= 1e-14:
+                selected.append(self._sample_at_offset(edge, pool, 0.0))
+                continue
+            candidates = [
+                sample for sample in pool.values()
+                if self._pool_key(sample) not in used
+            ]
+            if candidates:
+                nearest = min(
+                    candidates,
+                    key=lambda sample: abs(sample["offset_fractional"] - target),
+                )
+            else:
+                nearest = None
+            if nearest is None or abs(nearest["offset_fractional"] - target) > half_width / 8.0 + 1e-12:
+                nearest = self._sample_at_offset(edge, pool, float(target))
+            selected.append(nearest)
+            used.add(self._pool_key(nearest))
+        return sorted(selected, key=lambda sample: sample["offset_fractional"])
+
+    @staticmethod
+    def _adaptive_fit_is_resolved(fit, half_width, reciprocal_norm):
+        if not fit["valid"] or fit["fit_vertex_offset_fractional"] is None:
+            return False
+        if abs(fit["fit_vertex_offset_fractional"]) > half_width:
+            return False
+        allowance = max(
+            (sample["allowance_eV"] for sample in fit["samples"]), default=0.0,
+        )
+        energy_scale = (
+            abs(fit["curvature_eV_A2"])
+            * (reciprocal_norm * half_width) ** 2 / 2.0
+        )
+        residual_limit = max(1e-7, 10.0 * allowance, 0.01 * energy_scale)
+        return fit["fit_residual_eV"] <= residual_limit
+
+    def _validate_adaptive_vertex(self, edge, pool, fit):
+        offset = fit["fit_vertex_offset_fractional"]
+        sample = self._sample_at_offset(edge, pool, offset)
+        q = offset * self.reciprocal_norm
+        coefficients = fit["fit_coefficients"]
+        predicted = coefficients[0] + coefficients[1] * q + 0.5 * coefficients[2] * q ** 2
+        error = abs(sample["energy_eV"] - predicted)
+        allowance = max(sample["allowance_eV"], fit["curvature_allowance_eV_A2"] * q ** 2)
+        limit = max(1e-6, 4.0 * fit["fit_residual_eV"], 10.0 * allowance)
+        fit["vertex_validation_eV"] = float(error)
+        fit["vertex_validation_limit_eV"] = float(limit)
+        return error <= limit
+
+    def _compute_edge_adaptive(self, label):
+        edge = self._edge_definition(label)
+        degeneracy = self._degeneracy_status(edge)
+        if degeneracy is not None:
+            result = {
+                "status": degeneracy,
+                "converged": False,
+                "mass_over_m0": None,
+                "last_estimate_over_m0": None,
+                "band_index": int(edge["rank"]),
+                "k_fractional": list(map(float, edge["k_fractional"])),
+                "edge_energy_eV": float(edge["edge_energy"]),
+                "history": [],
+            }
+            self._edge_states[label] = {"result": result, "history": []}
+            self._persist_state("partially_converged")
+            return result
+
+        saved = self._edge_states.get(label, {})
+        pool = self._adaptive_pool(label, edge)
+        history = saved.get("history", [])
+        half_width = float(saved.get("half_width", self._initial_half_width()))
+        start_window = int(saved.get("next_window_index", 0))
+        reference_mass = saved.get("reference_mass")
+        for window_index in range(start_window, _MAX_WINDOW_REFINEMENTS + 1):
+            samples = self._adaptive_samples(edge, pool, half_width)
+            fit = self._make_fit(
+                edge, half_width, 0, window_index, samples,
+                sampling_strategy="adaptive",
+            )
+            mass = fit["mass_over_m0"]
+            absolute_change, relative_change = self._change(mass, reference_mass)
+            fit["absolute_change_over_m0"] = absolute_change
+            fit["relative_change"] = relative_change
+            fit["stable_count"] = 0
+            fit["window_change_over_m0"] = absolute_change
+            history.append(fit)
+            log.info(
+                "effective mass %s: adaptive window=%d, points=%d, estimate=%s m0.",
+                label, window_index, fit["n_points"],
+                f"{mass:.6g}" if mass is not None else "unresolved",
+            )
+            resolved = self._adaptive_fit_is_resolved(
+                fit, half_width, self.reciprocal_norm,
+            )
+            close = resolved and self._is_close(mass, reference_mass)
+            if close and self._validate_adaptive_vertex(edge, pool, fit):
+                result = self._terminal_result(label, edge, fit, history, "converged")
+                result["sampling_strategy"] = "adaptive"
+                self._edge_states[label] = {
+                    "result": result,
+                    "history": history,
+                    "adaptive_pool": list(pool.values()),
+                }
+                self._persist_state("partially_converged")
+                return result
+            if mass is not None:
+                reference_mass = mass
+            self._edge_states[label] = {
+                "history": history,
+                "adaptive_pool": list(pool.values()),
+                "half_width": half_width / 2.0,
+                "next_window_index": window_index + 1,
+                "reference_mass": reference_mass,
+            }
+            self._persist_state("running")
+            half_width /= 2.0
+
+        log.info(
+            "effective mass %s: adaptive sampling did not converge; falling back to nested grids.",
+            label,
+        )
+        self._edge_states[label] = {}
+        return self._compute_edge_nested(label)
+
     def _compute_edge(self, label):
+        saved = self._edge_states.get(label, {})
+        if (saved.get("result") or {}).get("converged"):
+            result = dict(saved["result"])
+            result["history"] = saved.get("history", [])
+            return result
+        if self.options["sampling_strategy"] == "adaptive":
+            return self._compute_edge_adaptive(label)
+        return self._compute_edge_nested(label)
+
+    def _compute_edge_nested(self, label):
         edge = self._edge_definition(label)
         saved = self._edge_states.get(label, {})
         if (saved.get("result") or {}).get("converged"):

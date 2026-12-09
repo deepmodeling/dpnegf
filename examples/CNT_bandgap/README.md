@@ -80,9 +80,20 @@ for explanation only; field values match `input.json`.
   "absolute_tol": 0.01,      // absolute mass tolerance in units of the free-electron mass m0
   "position_tol": 1e-5,      // fractional axial tolerance for automatic band-edge refinement
   "initial_half_width": null,// local fractional fitting half-width; null = inferred from the final global grid
-  "max_refinements": 4       // maximum density level per fitting window (5, 9, 17, ... local points)
+  "max_refinements": 4,      // maximum density level per fitting window (5, 9, 17, ... local points)
+  "sampling_strategy": "adaptive" // reuse nonuniform local samples; fall back to nested grids on failed checks
 }
 ```
+
+The library default is `sampling_strategy="adaptive"`: band-edge refinement
+first validates a quadratic-model vertex with a real spectrum, and the
+effective-mass stage reuses global, refinement, and identity-validated
+`bands.npz` samples as a nonuniform local pool. Adjacent-window mass stability,
+fit residual, curvature allowance, and a real vertex-energy check must all
+pass; otherwise the calculation falls back to the original `5 → 9 → 17`
+nested algorithm without discarding cached spectra. Set
+`sampling_strategy="nested"` explicitly to require the original convergence
+path.
 
 ## Requirements
 

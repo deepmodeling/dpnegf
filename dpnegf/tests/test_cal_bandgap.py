@@ -53,7 +53,14 @@ def test_bandgap_schema_defaults_and_rejects_invalid_periodicity():
     assert options["cache_options"]["use_saved"] is True
     assert options["output_options"]["effective_mass"] is False
     assert options["effective_mass_options"]["max_refinements"] == 4
+    assert options["effective_mass_options"]["sampling_strategy"] == "adaptive"
 
+    with pytest.raises(ValueError, match="sampling_strategy"):
+        normalize_run({
+            "structure": "structure.xyz",
+            "task_options": {"task": "cal_bandgap",
+                             "effective_mass_options": {"sampling_strategy": "unknown"}},
+        })
     with pytest.raises(ValueError, match="future release"):
         normalize_run({
             "structure": "structure.xyz", "pbc": [True, True, False],
@@ -628,6 +635,32 @@ def test_local_refine_targets_only_candidate_bands(monkeypatch):
     conduction = min(item["spectrum"][3][0] for item in evaluations.values())
     assert valence == pytest.approx(0.0, abs=1e-8)
     assert conduction == pytest.approx(1.0, abs=1e-8)
+
+
+def test_quadratic_band_edge_refinement_uses_single_vertex_per_band():
+    evaluations = {}
+
+    def evaluate(x, source="adaptive"):
+        key = float(round(x, 12))
+        if key not in evaluations:
+            evaluations[key] = {"spectrum": {
+                2: (-40.0 * (key - 0.0766) ** 2, 0.0),
+                3: (0.5 + 50.0 * (key - 0.1732) ** 2, 0.0),
+            }}
+        return evaluations[key]
+
+    for point in np.linspace(0.0, 0.5, 17):
+        evaluate(point, source="grid")
+    before = len(evaluations)
+    calculator = BandGapCalculator.__new__(BandGapCalculator)
+    refined = calculator._refine_extrema_quadratic(
+        evaluations, evaluate, occupied=2, xatol=1e-5,
+    )
+
+    assert refined is True
+    assert len(evaluations) - before == 2
+    assert max(evaluations, key=lambda x: evaluations[x]["spectrum"][2][0]) == pytest.approx(0.0766)
+    assert min(evaluations, key=lambda x: evaluations[x]["spectrum"][3][0]) == pytest.approx(0.1732)
 
 
 def test_hs_comparison_uses_five_e_minus_five_absolute_tolerance():
