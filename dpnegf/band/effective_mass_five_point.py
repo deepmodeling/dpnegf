@@ -10,7 +10,7 @@ from scipy.constants import electron_mass, elementary_charge, hbar
 
 log = logging.getLogger(__name__)
 
-_FIVE_POINT_ALGORITHM_VERSION = "five-point-v2"
+_FIVE_POINT_ALGORITHM_VERSION = "five-point-v3"
 _MASS_CONSTANT_EV_A2 = hbar ** 2 / electron_mass / elementary_charge * 1e20
 _COORDINATE_SCALE = 10 ** 12
 _HALF_ZONE_TICKS = _COORDINATE_SCALE // 2
@@ -86,6 +86,155 @@ def _check_band_window(records, rank, n_orbitals, center_tick):
     return minimum, peripheral_degenerate
 
 
+def assess_band_separation_risk(
+    records,
+    rank,
+    center_tick,
+    offsets_ticks,
+    options=None,
+):
+    inner_ticks = [
+        _mapped_tick(center_tick, offsets_ticks[index]) for index in (1, 3)
+    ]
+    center_item = records[center_tick]
+    center_spectrum = center_item["spectrum"]
+    diagnostics = []
+    for neighbour in (rank - 1, rank + 1):
+        if neighbour < 1 or neighbour not in center_spectrum:
+            continue
+        inner_items = [records[tick] for tick in inner_ticks]
+        if any(neighbour not in item["spectrum"] for item in inner_items):
+            continue
+        if any(rank not in item["spectrum"] for item in inner_items):
+            continue
+
+        def separation(item):
+            energy, allowance = item["spectrum"][rank]
+            neighbour_energy, neighbour_allowance = item["spectrum"][neighbour]
+            energy = float(energy)
+            neighbour_energy = float(neighbour_energy)
+            floating = _FLOAT_ALLOWANCE_FACTOR * max(
+                1.0, abs(energy), abs(neighbour_energy),
+            )
+            uncertainty = (
+                float(allowance) + float(neighbour_allowance) + 2.0 * floating
+            )
+            return abs(energy - neighbour_energy), uncertainty
+
+        center_separation, center_allowance = separation(center_item)
+        inner = [separation(item) for item in inner_items]
+        inner_separation = max(value for value, _ in inner)
+        separation_change = max(
+            abs(value - center_separation) for value, _ in inner
+        )
+        separation_allowance = max(
+            10.0 * max(center_allowance, allowance)
+            for _, allowance in inner
+        )
+        ratio = inner_separation / max(center_separation, 1e-15)
+        risk = (
+            separation_change > max(center_separation, separation_allowance)
+            and (ratio > 2.0 or ratio < 0.5)
+        )
+        diagnostics.append({
+            "neighbor_band_index": int(neighbour),
+            "center_separation_eV": float(center_separation),
+            "inner_separation_eV": float(inner_separation),
+            "separation_change_eV": float(separation_change),
+            "separation_allowance_eV": float(separation_allowance),
+            "separation_ratio": float(ratio),
+            "near_degenerate_risk": bool(risk),
+        })
+
+    risky = [item for item in diagnostics if item["near_degenerate_risk"]]
+    selected = max(
+        risky or diagnostics,
+        key=lambda item: item["separation_ratio"],
+        default=None,
+    )
+    return {
+        "near_degenerate_risk": bool(risky),
+        "neighbor_band_index": (
+            selected["neighbor_band_index"] if selected is not None else None
+        ),
+        "center_band_separation_eV": (
+            selected["center_separation_eV"] if selected is not None else None
+        ),
+        "inner_band_separation_eV": (
+            selected["inner_separation_eV"] if selected is not None else None
+        ),
+        "band_separation_ratio": (
+            selected["separation_ratio"] if selected is not None else None
+        ),
+        "band_separation_diagnostics": diagnostics,
+    }
+
+
+def assess_curvature_convergence(history, near_degenerate_risk=False):
+    result = {
+        "curvature_change_ratio": None,
+        "observed_convergence_order": None,
+        "asymptotic_regime_verified": not near_degenerate_risk,
+    }
+    if len(history) < 2:
+        return result
+    center_tick = int(history[-1]["center_tick"])
+    same_center = [
+        item for item in history if int(item["center_tick"]) == center_tick
+    ]
+    risk_history = near_degenerate_risk or any(
+        item.get("near_degenerate_risk", False) for item in same_center
+    )
+    result["asymptotic_regime_verified"] = not risk_history
+    if len(history) < 3:
+        return result
+    recent = history[-3:]
+    if any(
+        int(item["center_tick"]) != center_tick or not item.get("valid", False)
+        for item in recent
+    ):
+        return result
+    first, second, third = (
+        abs(float(item["curvature_eV_A2"])) for item in recent
+    )
+    previous_change = abs(second - first)
+    current_change = abs(third - second)
+    if previous_change > 0.0:
+        ratio = current_change / previous_change
+        result["curvature_change_ratio"] = float(ratio)
+        if ratio > 0.0 and math.isfinite(ratio):
+            result["observed_convergence_order"] = float(-math.log2(ratio))
+    noise = max(
+        float(item["curvature_spectral_allowance_eV_A2"]) for item in recent[-2:]
+    )
+    differences_resolved = (
+        previous_change > noise and current_change > noise
+    )
+    if risk_history and not near_degenerate_risk:
+        result["asymptotic_regime_verified"] = bool(
+            (not differences_resolved and max(previous_change, current_change) <= noise)
+            or (
+                differences_resolved
+                and result["observed_convergence_order"] is not None
+                and result["observed_convergence_order"] >= 2.0
+            )
+        )
+    return result
+
+
+def can_refine_curvature(fit, options, curvature_sign, mass_constant=_MASS_CONSTANT_EV_A2):
+    if not fit.get("extremum_ok", False):
+        return False
+    inner_curvature = float(fit["half_second_difference_eV_A2"])
+    if not math.isfinite(inner_curvature) or inner_curvature * float(curvature_sign) <= 0.0:
+        return False
+    predicted_spectral = 4.0 * float(fit["curvature_spectral_allowance_eV_A2"])
+    estimate = float(mass_constant / abs(inner_curvature))
+    _, allowance = _mass_interval(inner_curvature, predicted_spectral, mass_constant)
+    budget = float(options["absolute_tol"]) + float(options["relative_tol"]) * estimate
+    return allowance is not None and allowance <= budget
+
+
 def evaluate_five_point_template(
     records,
     offsets_ticks,
@@ -134,6 +283,9 @@ def evaluate_five_point_template(
         raise _BandWindowError("stencil_unavailable")
     minimum_separation, peripheral_degenerate = _check_band_window(
         records_by_tick, rank, n_orbitals, center_tick,
+    )
+    separation_risk = assess_band_separation_risk(
+        records_by_tick, rank, center_tick, offsets_ticks, options,
     )
 
     floating_allowance = _FLOAT_ALLOWANCE_FACTOR * max(1.0, max(abs(value) for value in energies))
@@ -228,6 +380,11 @@ def evaluate_five_point_template(
         "extremum_ok": bool(extremum_ok),
         "min_band_separation_eV": float(minimum_separation),
         "peripheral_degeneracy": bool(peripheral_degenerate),
+        **separation_risk,
+        "curvature_change_ratio": None,
+        "observed_convergence_order": None,
+        "asymptotic_regime_verified": not separation_risk["near_degenerate_risk"],
+        "refinement_reason": None,
         "fit_coefficients": [float(center_energy), float(gradient), float(curvature)],
         "fit_residual_eV": None,
         "fit_vertex_offset_fractional": vertex_offset,
@@ -290,6 +447,41 @@ def _aligned_step(center_tick, requested, max_refinements, bracket, extrema, mov
     return ticks if ticks >= quantum and math.isfinite(limit) and limit > 0.0 else None
 
 
+def resolve_five_point_sampling_plan(
+    rank,
+    seed_center,
+    curvature_sign,
+    initial_half_width,
+    max_refinements,
+    seed_spectra,
+    n_orbitals,
+):
+    rank = int(rank)
+    seed_tick = _coordinate_tick(seed_center)
+    seed = seed_tick / _COORDINATE_SCALE
+    requested = float(initial_half_width)
+    extrema = _resolvable_extrema(
+        seed_spectra, rank, curvature_sign, seed, requested,
+    )
+    lower = max([0.0, seed - requested, *[value for value in extrema if value < seed]])
+    upper = min([0.5, seed + requested, *[value for value in extrema if value > seed]])
+    bracket = (lower, upper)
+    step_ticks = _aligned_step(
+        seed_tick, requested, max_refinements, bracket, extrema, moved=False,
+    )
+    return {
+        "rank": rank,
+        "seed_center_tick": int(seed_tick),
+        "requested_half_width": requested,
+        "initial_step_ticks": None if step_ticks is None else int(step_ticks),
+        "bracket": [float(lower), float(upper)],
+        "bracket_ticks": [_coordinate_tick(lower), _coordinate_tick(upper)],
+        "other_extrema": [float(value) for value in extrema],
+        "other_extrema_ticks": [_coordinate_tick(value) for value in extrema],
+        "n_orbitals": None if n_orbitals is None else int(n_orbitals),
+    }
+
+
 def _result(edge, fit, history, status, shifts):
     converged = status == "converged"
     estimate = fit.get("mass_over_m0") if fit else None
@@ -322,6 +514,14 @@ def _result(edge, fit, history, status, shifts):
         "gradient_eV_A": fit.get("gradient_eV_A") if fit else None,
         "position_error_fractional": fit.get("position_error_fractional") if fit else None,
         "min_band_separation_eV": fit.get("min_band_separation_eV") if fit else None,
+        "near_degenerate_risk": fit.get("near_degenerate_risk", False) if fit else False,
+        "neighbor_band_index": fit.get("neighbor_band_index") if fit else None,
+        "center_band_separation_eV": fit.get("center_band_separation_eV") if fit else None,
+        "inner_band_separation_eV": fit.get("inner_band_separation_eV") if fit else None,
+        "band_separation_ratio": fit.get("band_separation_ratio") if fit else None,
+        "curvature_change_ratio": fit.get("curvature_change_ratio") if fit else None,
+        "observed_convergence_order": fit.get("observed_convergence_order") if fit else None,
+        "asymptotic_regime_verified": fit.get("asymptotic_regime_verified", False) if fit else False,
         "mass_interval_over_m0": fit.get("mass_interval_over_m0") if fit else None,
         "n_center_shifts": int(shifts),
         "history": history,
@@ -345,6 +545,7 @@ def compute_five_point_edge(
     state=None,
     checkpoint=None,
     mass_constant=_MASS_CONSTANT_EV_A2,
+    sampling_plan=None,
 ):
     """Compute one carrier edge using validated, same-center five-point templates."""
     rank = int(rank)
@@ -363,15 +564,19 @@ def compute_five_point_edge(
         extrema = list((state or {}).get("other_extrema", []))
         requested = float((state or {}).get("requested_half_width", initial_half_width))
     else:
-        seed = seed_tick / _COORDINATE_SCALE
-        requested = float(initial_half_width)
-        extrema = _resolvable_extrema(seed_spectra, rank, curvature_sign, seed, requested)
-        lower = max([0.0, seed - requested, *[value for value in extrema if value < seed]])
-        upper = min([0.5, seed + requested, *[value for value in extrema if value > seed]])
-        bracket = (lower, upper)
-        step_ticks = _aligned_step(
-            seed_tick, requested, max_refinements, bracket, extrema, moved=False,
+        plan = sampling_plan or resolve_five_point_sampling_plan(
+            rank=rank,
+            seed_center=seed_center,
+            curvature_sign=curvature_sign,
+            initial_half_width=initial_half_width,
+            max_refinements=max_refinements,
+            seed_spectra=seed_spectra,
+            n_orbitals=n_orbitals,
         )
+        requested = float(plan["requested_half_width"])
+        extrema = list(plan["other_extrema"])
+        bracket = tuple(plan["bracket"])
+        step_ticks = plan["initial_step_ticks"]
 
     center_energy = (state or {}).get("center_energy")
     if center_energy is None:
@@ -461,6 +666,15 @@ def compute_five_point_edge(
             return finish(exc.status)
         fit["window_index"] = int(level)
         history.append(fit)
+        fit.update(assess_curvature_convergence(
+            history, near_degenerate_risk=fit["near_degenerate_risk"],
+        ))
+        same_center_history = [
+            item for item in history if int(item["center_tick"]) == center_tick
+        ]
+        near_degenerate_history = any(
+            item.get("near_degenerate_risk", False) for item in same_center_history
+        )
 
         curvature = float(fit["curvature_eV_A2"])
         magnitude = abs(curvature)
@@ -477,6 +691,19 @@ def compute_five_point_edge(
         if magnitude <= 1e-12 and raw_allowance == 0.0:
             return finish("unresolved_curvature", fit)
         if not sign_ok:
+            fit["valid"] = False
+            fit["reason"] = "wrong_curvature_sign"
+            if (
+                level < max_refinements
+                and can_refine_curvature(
+                    fit, options, curvature_sign, mass_constant=mass_constant,
+                )
+            ):
+                fit["refinement_reason"] = "wrong_curvature_sign"
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
             return finish("wrong_curvature_sign", fit)
         spectral_budget = fit["spectral_mass_allowance_over_m0"]
         if (
@@ -542,6 +769,23 @@ def compute_five_point_edge(
                 commit()
                 continue
             return finish("edge_position_unresolved", fit)
+
+        if fit["near_degenerate_risk"]:
+            fit["refinement_reason"] = "rapid_band_separation_change"
+            if level < max_refinements:
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
+            return finish("unresolved_near_degenerate_curvature", fit)
+        if near_degenerate_history and not fit["asymptotic_regime_verified"]:
+            fit["refinement_reason"] = "near_degenerate_curvature_trend"
+            if level < max_refinements:
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
+            return finish("unresolved_near_degenerate_curvature", fit)
 
         mass_allowance = fit["mass_allowance_over_m0"]
         if mass_allowance is None or mass_allowance > fit["mass_error_budget_over_m0"]:

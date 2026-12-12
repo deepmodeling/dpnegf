@@ -25,6 +25,7 @@ from dpnegf.band.bandgap_cache import (
 from dpnegf.band.effective_mass_five_point import (
     _FIVE_POINT_ALGORITHM_VERSION,
     compute_five_point_edge,
+    resolve_five_point_sampling_plan,
 )
 
 log = logging.getLogger(__name__)
@@ -80,7 +81,11 @@ class EffectiveMassCalculator:
         self._adaptive_pools = {}
         self._seeded_spectra = None
         self._state_loaded = False
+        self.axis = bandgap_result.get("periodic_axis")
+        self.reciprocal_vector = self._reciprocal_vector()
+        self.reciprocal_norm = float(np.linalg.norm(self.reciprocal_vector)) if self.reciprocal_vector is not None else None
         self._bandgap_identity = bandgap_result_identity(bandgap_result)
+        self._five_point_sampling_plans = None
         self._options_identity = _json_fingerprint({
             "algorithm_version": _ALGORITHM_VERSION,
             "options": self.options,
@@ -95,9 +100,6 @@ class EffectiveMassCalculator:
             if self.spectrum_source is None and (inspection is None or evaluate is not None):
                 self.spectrum_source = "unstable:" + uuid.uuid4().hex
             self._update_five_point_identity()
-        self.axis = bandgap_result.get("periodic_axis")
-        self.reciprocal_vector = self._reciprocal_vector()
-        self.reciprocal_norm = float(np.linalg.norm(self.reciprocal_vector)) if self.reciprocal_vector is not None else None
 
     @classmethod
     def from_bandgap_cache(cls, output_path, options=None, results_path=None,
@@ -168,6 +170,31 @@ class EffectiveMassCalculator:
                 raise ValueError("The periodic cell vector must be nonzero for effective mass.")
             return 2.0 * np.pi * vector / norm2
 
+    def _resolved_five_point_sampling_plans(self):
+        if self._five_point_sampling_plans is not None:
+            return self._five_point_sampling_plans
+        if (
+            not self.bandgap_result.get("converged", False)
+            or self.bandgap_result.get("structure_mode") != "periodic"
+            or self.bandgap_result.get("gap_status") != "positive_gap"
+        ):
+            return None
+        seeds = self._seeded_spectrum_records()
+        plans = {}
+        for label in ("electron", "hole"):
+            edge = self._edge_definition(label)
+            plans[label] = resolve_five_point_sampling_plan(
+                rank=edge["rank"],
+                seed_center=edge["center"],
+                curvature_sign=edge["sign"],
+                initial_half_width=self._five_point_initial_half_width(),
+                max_refinements=self.options["max_refinements"],
+                seed_spectra=seeds,
+                n_orbitals=self.bandgap_result.get("n_orbitals"),
+            )
+        self._five_point_sampling_plans = plans
+        return plans
+
     def _update_five_point_identity(self):
         if self.options["sampling_strategy"] != "five_point" or self.spectrum_source is None:
             return
@@ -176,6 +203,7 @@ class EffectiveMassCalculator:
             "five_point_algorithm_version": _FIVE_POINT_ALGORITHM_VERSION,
             "options": self.options,
             "spectrum_source": self.spectrum_source,
+            "sampling_plan": self._resolved_five_point_sampling_plans(),
         })
 
     def _ensure_evaluator(self):
@@ -696,6 +724,7 @@ class EffectiveMassCalculator:
             state=saved if saved.get("sampling_strategy") == "five_point" else None,
             checkpoint=persist_five_point,
             mass_constant=_MASS_CONSTANT_EV_A2,
+            sampling_plan=self._resolved_five_point_sampling_plans()[label],
         )
 
     def _compute_edge(self, label):
