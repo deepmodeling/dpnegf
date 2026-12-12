@@ -79,8 +79,6 @@ class EffectiveMassCalculator:
         self._edge_states = {}
         self._adaptive_pools = {}
         self._seeded_spectra = None
-        self._adaptive_pools = {}
-        self._seeded_spectra = None
         self._state_loaded = False
         self._bandgap_identity = bandgap_result_identity(bandgap_result)
         self._options_identity = _json_fingerprint({
@@ -370,7 +368,6 @@ class EffectiveMassCalculator:
             "window_index": int(window_index),
             "density_level": int(density_level),
             "half_width_fractional": float(half_width),
-            "sampling_strategy": sampling_strategy,
             "sampling_strategy": sampling_strategy,
             "n_points": len(samples),
             "mass_over_m0": mass,
