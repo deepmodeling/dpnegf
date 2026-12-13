@@ -171,6 +171,10 @@ class BandGapCalculator:
         self.cache_options.setdefault("use_saved", True)
         self.cache_options.setdefault("save", True)
         self.cache_options.setdefault("path", None)
+        self.cache_options.setdefault("legacy_path", None)
+        self.cache_options.setdefault("mode", "normal")
+        self.cache_options.setdefault("reuse_spectra", True)
+        self.cache_options.setdefault("verify_band_edges", True)
         if self.solver_options["backend"] not in ("superlu", "zhetrf"):
             raise ValueError("Unsupported inertia backend.")
 
@@ -924,7 +928,8 @@ class BandGapCalculator:
         run_config = self.results_path.parent / "run_config.json"
         write_bandgap_state(
             self.results_path, result, self.task_options,
-            structure=self.structure, checkpoint=self.checkpoint,
+            structure=self.structure,
+            checkpoint=None if result.get("cache", {}).get("legacy_migration") else self.checkpoint,
             run_config=run_config if run_config.is_file() else None,
         )
 
@@ -992,9 +997,64 @@ class BandGapCalculator:
         gap_fig.tight_layout()
         gap_fig.savefig(self.results_path / "gap.png")
 
+    def _compute_legacy_effective_mass(self):
+        if self.results_path is None:
+            raise ValueError("effective_mass_only cache recovery requires an output results path.")
+        from dpnegf.band.bandgap_cache import (
+            BandGapCacheInspector,
+            load_hs_blocks,
+        )
+        from dpnegf.band.effective_mass import EffectiveMassCalculator
+        from dpnegf.band.legacy_cache import (
+            legacy_results_directory,
+            migrate_legacy_bandgap_cache,
+            validate_legacy_structure,
+        )
+
+        source = legacy_results_directory(self.cache_options["legacy_path"]).resolve()
+        self._atoms, mode, axis = self._read_structure()
+        gap_path = self.results_path / "gap.json"
+        if gap_path.is_file():
+            inspection = BandGapCacheInspector(self.results_path).inspect()
+            result = inspection.bandgap_result or {}
+            migration = (result.get("cache") or {}).get("legacy_migration") or {}
+            if not migration or Path(migration.get("source", "")).resolve() != source:
+                raise ValueError("The output gap.json does not belong to the selected legacy cache.")
+            if not inspection.ready:
+                raise ValueError("The migrated bandgap cache is invalid: " + "; ".join(inspection.messages))
+            _, _, atom_norbs, _ = load_hs_blocks(
+                inspection.hs_cache_path, expected_key=result["cache"]["hs_fingerprint"],
+            )
+            validate_legacy_structure(result, self._atoms, atom_norbs, mode, axis)
+        else:
+            result, self._evaluations = migrate_legacy_bandgap_cache(
+                source, self.results_path, self.task_options,
+                atoms=self._atoms, mode=mode, axis=axis,
+                reuse_spectra=self.cache_options["reuse_spectra"],
+                verify_band_edges=self.cache_options["verify_band_edges"],
+            )
+            self._five_point_evaluations = {}
+            result["solver_statistics"]["stage_wall_seconds"] = (
+                time.perf_counter() - self._gap_stage_started
+            )
+            self._save_outputs(result)
+            log.info(
+                "Legacy bandgap restored without global k search; migrated %d spectra.",
+                result["cache"]["spectrum_migrations"],
+            )
+        mass_path = self.results_path / "effective_mass"
+        calculator = EffectiveMassCalculator.from_bandgap_cache(
+            self.results_path, options=self.effective_mass_options,
+            results_path=mass_path, plot=self.output_options["plot"],
+        )
+        result["effective_mass"] = calculator.compute()
+        return result
+
     def compute(self):
         """Compute and return a JSON-compatible result dictionary."""
         self._gap_stage_started = time.perf_counter()
+        if self.cache_options["mode"] == "effective_mass_only":
+            return self._compute_legacy_effective_mass()
         try:
             from threadpoolctl import threadpool_limits
         except ImportError:

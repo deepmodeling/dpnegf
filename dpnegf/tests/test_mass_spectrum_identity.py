@@ -1,7 +1,10 @@
 import json
+import logging
+import shutil
 
 import numpy as np
 import pytest
+from ase import Atoms
 
 import dpnegf.band.spectrum as spectrum_module
 from dpnegf.band.bandgap_cache import (
@@ -346,3 +349,151 @@ def test_runtime_fallback_results_are_not_cached_as_normal_zhetrf(tmp_path, monk
     assert not list((path / "hs_blocks_spectra").glob("*.npz"))
     state = json.loads((path / "runtime_fallback/state.json").read_text())
     assert state["spectrum_reusable"] is False
+
+
+def _legacy_cache_case(root, hopping=0.25):
+    results = root / "results"
+    results.mkdir(parents=True)
+    h = {
+        "0_0_0_0_0": np.diag([-4.0, -1.5, 1.5, 4.0]),
+        "0_0_0_0_1": np.diag([0.0, hopping, -hopping, 0.0]),
+    }
+    s = {"0_0_0_0_0": np.eye(4)}
+    BandGapCalculator._write_cached_blocks(results / "hs_blocks.npz", "toy", h, s, [4], {})
+    kpoints = np.asarray([[0.0, 0.0, value] for value in (0.0, 0.03125, 0.0625, 0.5)])
+    ranks = np.asarray([1, 2, 3, 4])
+    energies = []
+    for kpoint in kpoints:
+        phase = np.cos(2.0 * np.pi * kpoint[2])
+        energies.append([
+            -4.0, -1.0 - 2 * hopping + 2 * hopping * phase,
+            1.0 + 2 * hopping - 2 * hopping * phase, 4.0,
+        ])
+    energies = np.asarray(energies)
+    allowances = np.full(energies.shape, 5e-7)
+    gap = {
+        "algorithm_version": "realspace-blocks-v3",
+        "structure_mode": "periodic", "gap_type": "periodic_band_gap",
+        "gap_status": "positive_gap", "converged": True,
+        "periodic_axis": 2, "formula": "C", "n_atoms": 1,
+        "n_orbitals": 4, "n_electrons": 4.0, "occupied_bands": 2,
+        "band_indices": ranks.tolist(), "cell_angstrom": np.diag([10.0, 10.0, 3.0]).tolist(),
+        "pbc": [False, False, True], "vbm_eV": -1.0, "cbm_eV": 1.0,
+        "vbm_k_fractional": [0.0, 0.0, 0.0],
+        "cbm_k_fractional": [0.0, 0.0, 0.0],
+        "signed_gap_eV": 2.0, "band_gap_eV": 2.0,
+        "minimum_direct_gap_eV": 2.0, "numerical_allowance_eV": 5e-7,
+        "numerical_allowance_type": ["bisection_half_width"],
+        "requested_resolution_eV": 0.01, "below_requested_resolution": False,
+        "k_convergence": [{"nk": 17}],
+        "kpoints_fractional": kpoints.tolist(), "solver": ["inertia"],
+        "overlap_included": True, "warnings": [],
+        "cache": {
+            "hs_fingerprint": "toy", "path": str(results / "hs_blocks.npz"),
+            "source_fingerprint": "checkpoint:legacy",
+        },
+    }
+    (results / "gap.json").write_text(json.dumps(gap))
+    np.savez_compressed(
+        results / "bands.npz", kpoints_fractional=kpoints, band_indices=ranks,
+        eigenvalues_eV=energies, eigenvalue_allowances_eV=allowances,
+    )
+    options = {
+        "method": "inertia", "backend": "superlu", "dense_limit": 1000,
+        "edge_tol": 1e-6, "energy_bounds": [-5.0, 5.0], "energy_shift": None,
+    }
+    from dpnegf.band.legacy_cache import legacy_spectrum_identity
+
+    spectra = results / "hs_blocks_spectra"
+    spectra.mkdir()
+    for kpoint, values, errors in zip(kpoints, energies, allowances):
+        identity = legacy_spectrum_identity(kpoint, ranks, 2, "toy", options)
+        np.savez_compressed(
+            spectra / f"{identity}.npz",
+            metadata=np.asarray(json.dumps({
+                "identity": identity, "allowance_eV": 5e-7,
+                "solver": "inertia", "inertia_probes": 1,
+            })),
+            band_indices=ranks, eigenvalues_eV=values, band_allowances_eV=errors,
+        )
+    return results
+
+
+def _legacy_calculator(legacy_path, results_path):
+    return BandGapCalculator(
+        structure=Atoms("C", cell=[10, 10, 3], pbc=[0, 0, 1]),
+        checkpoint=__file__, results_path=results_path,
+        task_options={
+            "structure_options": {"mode": "periodic", "pbc": [False, False, True]},
+            "occupation_options": {"nel_atom": {"C": 4.0}},
+            "solver_options": {
+                "method": "inertia", "backend": "superlu",
+                "edge_tol": 1e-6, "energy_bounds": [-5.0, 5.0],
+            },
+            "output_options": {"effective_mass": True, "plot": False},
+            "effective_mass_options": {
+                "sampling_strategy": "five_point", "initial_half_width": 0.03125,
+                "position_tol": 0.01,
+            },
+            "cache_options": {
+                "legacy_path": str(legacy_path), "mode": "effective_mass_only",
+                "reuse_spectra": True, "verify_band_edges": True,
+            },
+        },
+    )
+
+
+def test_legacy_effective_mass_only_migrates_spectra_and_warms_up(tmp_path):
+    legacy = _legacy_cache_case(tmp_path / "legacy")
+    output = tmp_path / "migrated"
+    first = _legacy_calculator(legacy, output).compute()
+    assert first["bandgap_search_performed"] is False
+    assert first["cache"]["inference_performed"] is False
+    assert first["cache"]["spectrum_migrations"] == 4
+    assert first["band_edge_verification"]["kpoints_checked"] == 1
+    assert first["effective_mass"]["spectrum_cache"]["hits"] > 0
+    assert (output / "effective_mass/state.json").is_file()
+    assert "matrix_identity" not in json.loads((legacy / "gap.json").read_text())
+
+    second = _legacy_calculator(legacy, output).compute()
+    assert second["effective_mass"]["spectrum_cache"]["misses"] == 0
+    assert second["effective_mass"]["solver_statistics"]["inertia_attempts"] == 0
+
+
+def test_legacy_effective_mass_only_rejects_overwritten_hs(tmp_path):
+    legacy = _legacy_cache_case(tmp_path / "legacy")
+    h = {
+        "0_0_0_0_0": np.diag([-4.0, -2.0, 2.5, 4.0]),
+        "0_0_0_0_1": np.diag([0.0, 0.5, -0.5, 0.0]),
+    }
+    BandGapCalculator._write_cached_blocks(
+        legacy / "hs_blocks.npz", "toy", h,
+        {"0_0_0_0_0": np.eye(4)}, [4], {},
+    )
+    with pytest.raises(ValueError, match="Legacy band-edge verification failed"):
+        _legacy_calculator(legacy, tmp_path / "migrated").compute()
+
+
+def test_legacy_missing_files_log_resolved_paths(tmp_path, caplog):
+    legacy = tmp_path / "missing" / "results"
+    legacy.mkdir(parents=True)
+    with caplog.at_level(logging.ERROR, logger="dpnegf.band.legacy_cache"):
+        with pytest.raises(ValueError) as error:
+            _legacy_calculator(legacy, tmp_path / "migrated").compute()
+    message = str(error.value)
+    assert str(legacy) in message
+    for name in ("gap.json", "hs_blocks.npz", "bands.npz"):
+        assert str(legacy / name) in message
+    assert "Legacy cache directory" in caplog.text
+    assert str(legacy / "gap.json") in caplog.text
+
+
+def test_legacy_missing_spectrum_directory_logs_error(tmp_path, caplog):
+    legacy = _legacy_cache_case(tmp_path / "legacy")
+    spectra = legacy / "hs_blocks_spectra"
+    shutil.rmtree(spectra)
+    with caplog.at_level(logging.ERROR, logger="dpnegf.band.legacy_cache"):
+        with pytest.raises(ValueError, match="reuse_spectra=false") as error:
+            _legacy_calculator(legacy, tmp_path / "migrated").compute()
+    assert str(spectra) in str(error.value)
+    assert str(spectra) in caplog.text

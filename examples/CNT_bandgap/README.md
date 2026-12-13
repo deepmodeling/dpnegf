@@ -352,5 +352,42 @@ local spectra to the shared cache, and does not rewrite `gap.json` or the
 original band-structure outputs. Its own `state.json` supports continuation
 from the last committed local fitting level.
 
+### Migrate an early cache and compute only effective mass
+
+Early cache directories containing `gap.json`, `hs_blocks.npz`, `bands.npz`,
+and legacy per-k spectra can be migrated explicitly through the existing
+`cache_options`:
+
+```json
+"cache_options": {
+  "legacy_path": "/path/to/legacy/output/results",
+  "mode": "effective_mass_only",
+  "reuse_spectra": true,
+  "verify_band_edges": true
+}
+```
+
+Use a separate output directory. The legacy directory is read-only. This mode
+skips model inference and the global k-grid search, preserves the legacy
+VBM/CBM as band-edge seeds, and runs only band-edge verification plus the
+requested effective-mass calculation. `verify_band_edges=true` performs fresh
+spectrum solves at the VBM/CBM positions and compares all retained bands before
+starting the mass calculation.
+
+With `reuse_spectra=true`, the migration reconstructs every legacy spectrum
+identity from the current `solver_options`, checks its energies and allowances
+against `bands.npz`, and writes a current matrix-bound v4 cache. The original
+legacy solver configuration must therefore match the six legacy fields
+`method`, `backend`, `dense_limit`, `edge_tol`, `energy_bounds`, and
+`energy_shift`. Matching local mass samples become cache hits; only missing
+points are solved. Set `reuse_spectra=false` to reuse only the legacy band
+edges and recompute all mass samples. Early Dense spectra cannot be migrated
+across the unified Bloch assembly change.
+
+The migrated result records `bandgap_search_performed=false`, migration counts,
+and verification diagnostics. Global bandgap convergence is inherited from the
+explicitly selected legacy result; subsequent runs use the normal current
+cache and mass-state recovery.
+
 The complete user-facing option reference is maintained in this README and the
 tracked input schema in `dpnegf/utils/argcheck.py`.

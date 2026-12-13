@@ -757,7 +757,11 @@ def validate_cal_bandgap_options(data):
             "initial_half_width": None, "max_refinements": 4,
             "sampling_strategy": "adaptive",
         },
-        "cache_options": {"use_saved": True, "save": True, "path": None},
+        "cache_options": {
+            "use_saved": True, "save": True, "path": None,
+            "legacy_path": None, "mode": "normal",
+            "reuse_spectra": True, "verify_band_edges": True,
+        },
     }
     for group_name, fields in defaults.items():
         group = task.setdefault(group_name, {})
@@ -770,6 +774,14 @@ def validate_cal_bandgap_options(data):
     k_options = task["k_options"]
     output = task["output_options"]
     effective_mass = task["effective_mass_options"]
+    cache = task["cache_options"]
+    if cache["mode"] not in ("normal", "effective_mass_only"):
+        raise ValueError("cache_options.mode must be 'normal' or 'effective_mass_only'.")
+    if cache["mode"] == "effective_mass_only":
+        if not cache["legacy_path"]:
+            raise ValueError("cache_options.legacy_path is required in effective_mass_only mode.")
+        if not output["effective_mass"]:
+            raise ValueError("effective_mass_only mode requires output_options.effective_mass=true.")
 
     if structure["mode"] not in ("auto", "finite", "periodic"):
         raise ValueError("cal_bandgap.structure_options.mode must be auto, finite, or periodic.")
@@ -1073,6 +1085,14 @@ def cal_bandgap():
                      doc="Save inferred real-space H/S blocks for reuse."),
             Argument("path", [str, None], optional=True, default=None,
                      doc="Optional cache file path. By default the cache is stored under results_path."),
+            Argument("legacy_path", [str, None], optional=True, default=None,
+                     doc="Legacy cal_bandgap output/results directory used by effective_mass_only recovery."),
+            Argument("mode", str, optional=True, default="normal",
+                     doc="Cache mode: normal or effective_mass_only. The latter skips global bandgap search and migrates an explicit legacy result."),
+            Argument("reuse_spectra", bool, optional=True, default=True,
+                     doc="Migrate legacy per-k spectra after validating their identities against solver_options and bands.npz."),
+            Argument("verify_band_edges", bool, optional=True, default=True,
+                     doc="Verify legacy VBM/CBM positions with fresh real spectra before effective-mass recovery."),
         ]),
     ]
 
