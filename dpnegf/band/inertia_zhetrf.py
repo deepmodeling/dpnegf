@@ -1,6 +1,7 @@
 """Complex Hermitian inertia counting using LAPACK ZHETRF."""
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 from scipy import sparse
@@ -15,6 +16,10 @@ _ZHETRF_HERMITIAN_TOL = 1e-12
 
 class BackendUnavailable(Exception):
     """The requested inertia backend cannot be used."""
+
+    def __init__(self, message, reason_code="unavailable"):
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class UnreliableInertia(RuntimeError):
@@ -74,36 +79,59 @@ def _count_d_lower(af, ipiv, tol):
     return int(count)
 
 
-def _zhetrf_negative_count(matrix):
+@dataclass(frozen=True)
+class ZhetrfWorkspace:
+    dimension: int
+    lwork: int
+    estimated_bytes: int
+    budget_bytes: int
+
+
+def prepare_zhetrf_workspace(n, *, max_n=None, max_workspace_mib=None):
+    n = int(n)
+    if n <= 0:
+        raise ValueError("Matrix dimension must be positive.")
+    if max_n is None:
+        max_n = _ZHETRF_MAX_N
+    if max_workspace_mib is None:
+        max_workspace_mib = _ZHETRF_MAX_WORKSPACE_MIB
+    if n > max_n:
+        raise BackendUnavailable(
+            f"Matrix dimension {n} exceeds ZHETRF limit {max_n}.",
+            reason_code="dimension_limit",
+        )
+    required = ("zhetrf_lwork", "zhetrf", "zhecon")
+    if not all(callable(getattr(lapack, name, None)) for name in required):
+        raise BackendUnavailable(
+            "Required ZHETRF LAPACK wrappers are unavailable.",
+            reason_code="lapack_unavailable",
+        )
+    work, info = lapack.zhetrf_lwork(n, lower=1)
+    if info != 0 or not np.isfinite(work) or work.real < n:
+        raise BackendContractError("Invalid ZHETRF workspace query.")
+    lwork = int(math.ceil(work.real))
+    estimated_bytes = 4 * 16 * n * n + 16 * lwork + 128 * n
+    budget_bytes = int(max_workspace_mib * 1024 * 1024)
+    if estimated_bytes > budget_bytes:
+        raise BackendUnavailable(
+            "ZHETRF workspace exceeds the configured memory budget.",
+            reason_code="workspace_limit",
+        )
+    return ZhetrfWorkspace(n, lwork, estimated_bytes, budget_bytes)
+
+
+def _zhetrf_negative_count(matrix, *, workspace=None):
     """Count negative eigenvalues without modifying the input matrix."""
     if len(matrix.shape) != 2:
         raise ValueError("Expected a two-dimensional matrix.")
     n, m = matrix.shape
     if n == 0 or n != m:
         raise ValueError("Inertia counting requires a nonempty square matrix.")
-
-    if n > _ZHETRF_MAX_N:
-        raise BackendUnavailable(
-            f"Matrix dimension {n} exceeds ZHETRF limit {_ZHETRF_MAX_N}."
-        )
-
-    required = ("zhetrf_lwork", "zhetrf", "zhecon")
-    if not all(callable(getattr(lapack, name, None)) for name in required):
-        raise BackendUnavailable(
-            "Required complex Hermitian LAPACK wrappers are unavailable."
-        )
-
-    work, info = lapack.zhetrf_lwork(n, lower=1)
-    if info != 0 or not np.isfinite(work) or work.real < n:
-        raise BackendContractError("Invalid ZHETRF workspace query.")
-    lwork = int(math.ceil(work.real))
-
-    estimated_bytes = 4 * 16 * n * n + 16 * lwork + 128 * n
-    budget_bytes = _ZHETRF_MAX_WORKSPACE_MIB * 1024 * 1024
-    if estimated_bytes > budget_bytes:
-        raise BackendUnavailable(
-            "ZHETRF estimated temporary workspace exceeds the configured safety limit."
-        )
+    if workspace is None:
+        workspace = prepare_zhetrf_workspace(n)
+    if workspace.dimension != n:
+        raise BackendContractError("ZHETRF workspace dimension mismatch.")
+    lwork = workspace.lwork
 
     a = sparse.csc_matrix(matrix, dtype=np.complex128, copy=True)
     a.sum_duplicates()
