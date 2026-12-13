@@ -732,6 +732,8 @@ def validate_cal_bandgap_options(data):
     """Validate cross-field constraints for the standalone band-gap task."""
     import math
 
+    from dpnegf.band.solver_utils import normalize_solver_options
+
     dtype = data.get("dtype")
     if dtype is not None and dtype != "float32":
         raise ValueError(
@@ -761,6 +763,7 @@ def validate_cal_bandgap_options(data):
         group = task.setdefault(group_name, {})
         for key, value in fields.items():
             group.setdefault(key, value)
+    task["solver_options"] = normalize_solver_options(task["solver_options"])
     structure = task["structure_options"]
     occupation = task["occupation_options"]
     solver = task["solver_options"]
@@ -1014,6 +1017,14 @@ def cal_bandgap():
                      doc="Initial energy interval in eV for inertia solving; it expands when needed."),
             Argument("energy_shift", [float, int, None], optional=True, default=None,
                      doc="Optional shift-invert energy hint in eV."),
+            Argument("zhetrf_max_n", int, optional=True, default=3000,
+                     doc="Maximum matrix dimension allowed for the dense Hermitian ZHETRF inertia backend."),
+            Argument("zhetrf_max_workspace_mib", int, optional=True, default=512,
+                     doc="Estimated temporary memory budget in MiB for ZHETRF inertia factorization."),
+            Argument("shift_hint_policy", str, optional=True, default="midgap",
+                     doc="Warm-start shift selection policy: midgap or gap_window."),
+            Argument("bloch_assembly", str, optional=True, default="direct",
+                     doc="Sparse Bloch matrix assembly strategy: direct or grouped."),
         ]),
         Argument("k_options", dict, optional=True, default={}, sub_fields=[
             Argument("initial_nk", int, optional=True, default=9,
