@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -58,10 +59,16 @@ class EffectiveMassCalculator:
     """
 
     def __init__(self, bandgap_result, evaluate=None, options=None,
-                 results_path=None, plot=False, inspection=None, spectrum_source=None):
+                 results_path=None, plot=False, inspection=None, spectrum_source=None,
+                 runtime=None):
         self.bandgap_result = bandgap_result
         self._evaluate = evaluate
-        self.spectrum_source = spectrum_source or getattr(evaluate, "spectrum_source", None)
+        self.spectrum_source = (
+            spectrum_source or getattr(evaluate, "spectrum_source", None)
+            or bandgap_result.get("spectrum_source")
+        )
+        self._runtime = runtime
+        self._custom_evaluator = evaluate is not None and inspection is None
         self.options = dict(options or {})
         for key, value in {
             "relative_tol": 0.05,
@@ -99,7 +106,7 @@ class EffectiveMassCalculator:
         if self.options["sampling_strategy"] == "five_point":
             if self.spectrum_source is None and (inspection is None or evaluate is not None):
                 self.spectrum_source = "unstable:" + uuid.uuid4().hex
-            self._update_five_point_identity()
+            self._update_mass_identity()
 
     @classmethod
     def from_bandgap_cache(cls, output_path, options=None, results_path=None,
@@ -195,16 +202,33 @@ class EffectiveMassCalculator:
         self._five_point_sampling_plans = plans
         return plans
 
-    def _update_five_point_identity(self):
-        if self.options["sampling_strategy"] != "five_point" or self.spectrum_source is None:
+    def _update_mass_identity(self):
+        if self.spectrum_source is None:
             return
-        self._options_identity = _json_fingerprint({
+        strategy = self.options["sampling_strategy"]
+        payload = {
             "algorithm_version": _ALGORITHM_VERSION,
-            "five_point_algorithm_version": _FIVE_POINT_ALGORITHM_VERSION,
+            "identity_version": "mass-resume-v2",
             "options": self.options,
             "spectrum_source": self.spectrum_source,
-            "sampling_plan": self._resolved_five_point_sampling_plans(),
-        })
+        }
+        if strategy == "five_point":
+            payload.update({
+                "five_point_algorithm_version": _FIVE_POINT_ALGORITHM_VERSION,
+                "sampling_plan": self._resolved_five_point_sampling_plans(),
+            })
+        else:
+            payload["initial_half_width"] = self._initial_half_width()
+            if strategy == "adaptive":
+                seeds = self._seeded_spectrum_records()
+                payload["sampling_pool"] = _json_fingerprint([
+                    (
+                        coordinate,
+                        {str(rank): list(values) for rank, values in sorted(spectrum.items())},
+                    )
+                    for coordinate, spectrum in sorted(seeds, key=lambda item: item[0])
+                ])
+        self._options_identity = _json_fingerprint(payload)
 
     def _ensure_evaluator(self):
         if self._evaluate is not None:
@@ -215,7 +239,7 @@ class EffectiveMassCalculator:
         self._session = BandGapEvaluationSession.from_inspection(self.inspection)
         self._evaluate = self._session.evaluate
         self.spectrum_source = self._session.spectrum_source
-        self._update_five_point_identity()
+        self._update_mass_identity()
 
     def _validate_options(self):
         for key in ("relative_tol", "absolute_tol", "position_tol"):
@@ -261,29 +285,61 @@ class EffectiveMassCalculator:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Could not read effective-mass state {path}: {exc}") from exc
+        production = self.inspection is not None and not self._custom_evaluator
+        legacy_compatible = (
+            self._custom_evaluator
+            and self.options["sampling_strategy"] in {"adaptive", "nested"}
+            and self.spectrum_source is None
+        )
+        if payload.get("schema_version") != 2 and not legacy_compatible:
+            log.info("Ignoring effective-mass state without a current numerical-source identity.")
+            return
+        if payload.get("bandgap_result_identity") != self._bandgap_identity:
+            log.info("Ignoring effective-mass state with a different bandgap result.")
+            return
+        if self.spectrum_source is not None and payload.get("spectrum_source") != self.spectrum_source:
+            log.info("Ignoring effective-mass state with a different numerical spectrum source.")
+            return
+        if (
+            self.spectrum_source is not None
+            and (
+                payload.get("spectrum_reusable") is not True
+                or self.bandgap_result.get("spectrum_reusable", True) is not True
+            )
+        ):
+            log.info("Ignoring effective-mass state from a non-reusable spectrum calculation.")
+            return
+        if production and payload.get("schema_version") != 2:
+            log.info("Ignoring legacy production effective-mass state.")
+            return
         options_match = payload.get("options_identity") == self._options_identity
-        if self.options["sampling_strategy"] == "nested":
+        if self._custom_evaluator and self.options["sampling_strategy"] == "nested":
             options_match = options_match or payload.get("options_identity") == self._legacy_options_identity
-        if payload.get("bandgap_result_identity") != self._bandgap_identity or not options_match:
-            log.info("Ignoring effective-mass state with a different bandgap result or options.")
+        if not options_match:
+            log.info("Ignoring effective-mass state with different effective-mass options.")
             return
         self._edge_states = payload.get("edges", {})
 
     def _persist_state(self, status="running"):
         if self.results_path is None:
             return
+        runtime = self._session.runtime if self._session is not None else self._runtime
+        reusable = self.bandgap_result.get("spectrum_reusable", True)
+        if runtime is not None:
+            reusable = reusable and runtime.statistics()["spectrum_reusable"]
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "algorithm_version": _ALGORITHM_VERSION,
             "status": status,
             "bandgap_result_identity": self._bandgap_identity,
             "options_identity": self._options_identity,
+            "spectrum_source": self.spectrum_source,
+            "spectrum_reusable": bool(reusable),
             "options": self.options,
             "edges": self._edge_states,
         }
         if self.options["sampling_strategy"] == "five_point":
             payload["five_point_algorithm_version"] = _FIVE_POINT_ALGORITHM_VERSION
-            payload["spectrum_source"] = self.spectrum_source
         _atomic_write_json(self.results_path / "state.json", payload)
 
     def _initial_half_width(self):
@@ -483,8 +539,17 @@ class EffectiveMassCalculator:
         if self._seeded_spectra is not None:
             return self._seeded_spectra
         records = []
+        declared_source = self.bandgap_result.get("spectrum_source")
+        if (
+            (declared_source is not None and declared_source != self.spectrum_source)
+            or self.bandgap_result.get("spectrum_reusable") is False
+        ):
+            self._seeded_spectra = records
+            return records
         spectra = self.bandgap_result.get("k_spectra") or []
         for item in spectra:
+            if item.get("spectrum_source", declared_source) not in (None, self.spectrum_source):
+                continue
             coordinate = float(item["k_fractional"][self.axis])
             spectrum = {
                 int(rank): (float(energy), float(allowance))
@@ -502,6 +567,13 @@ class EffectiveMassCalculator:
                         metadata = json.loads(str(archive["metadata"].item()))
                         if metadata.get("bandgap_result_identity") != self._bandgap_identity:
                             raise ValueError("bands.npz does not match the validated bandgap result")
+                        saved_source = metadata.get("spectrum_source")
+                        if saved_source != self.spectrum_source and (
+                            self._session is not None or saved_source is not None
+                        ):
+                            raise ValueError("bands.npz was generated by a different numerical spectrum source")
+                        if self._session is not None and metadata.get("spectrum_reusable") is not True:
+                            raise ValueError("bands.npz contains a non-reusable numerical spectrum")
                         kpoints = np.asarray(archive["kpoints_fractional"], dtype=float)
                         ranks = np.asarray(archive["band_indices"], dtype=int)
                         energies = np.asarray(archive["eigenvalues_eV"], dtype=float)
@@ -957,6 +1029,7 @@ class EffectiveMassCalculator:
             BandGapNotConvergedError: If the source bandgap or cache is not ready.
             ValueError: If restored state or structural metadata is inconsistent.
         """
+        mass_wall_started = time.perf_counter()
         if self.inspection is not None and not self.inspection.ready:
             messages = "; ".join(self.inspection.messages) or self.inspection.stage
             raise BandGapNotConvergedError(messages)
@@ -967,8 +1040,16 @@ class EffectiveMassCalculator:
         if self.bandgap_result.get("gap_status") != "positive_gap":
             return self._not_applicable("Electron and hole masses require a converged positive bandgap.")
 
-        if self.options["sampling_strategy"] == "five_point" and self._evaluate is None:
+        if self._evaluate is None:
             self._ensure_evaluator()
+            created_session = self._session is not None
+        else:
+            created_session = False
+        self._update_mass_identity()
+        runtime = self._session.runtime if self._session is not None else self._runtime
+        statistics_snapshot = runtime.stats.snapshot() if runtime is not None else None
+        if created_session:
+            statistics_snapshot["hs_load_seconds"] = 0.0
         self._load_resume_state()
         try:
             from threadpoolctl import threadpool_limits
@@ -1016,6 +1097,21 @@ class EffectiveMassCalculator:
         }
         if self._session is not None:
             result["spectrum_cache"] = dict(self._session.cache_counts)
+        if runtime is not None:
+            statistics = runtime.statistics_since(statistics_snapshot)
+            statistics["stage_wall_seconds"] = time.perf_counter() - mass_wall_started
+            if self._session is not None:
+                cached_records = [
+                    *self._session._evaluations.values(),
+                    *self._session._five_point_evaluations.values(),
+                ]
+                statistics["cached_inertia_backends"] = sorted({
+                    item["cache_metadata"]["actual_inertia_backend"]
+                    for item in cached_records
+                    if item["cache_metadata"].get("actual_inertia_backend") is not None
+                })
+            result["solver_statistics"] = statistics
+            result["spectrum_reusable"] = result["solver_statistics"]["spectrum_reusable"]
         self._persist_state(status)
         self._save_outputs(result)
         return result

@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -23,6 +24,9 @@ import numpy as np
 from scipy import sparse
 from scipy.optimize import minimize_scalar
 
+from dpnegf.band.bloch_assembler import BlochMatrixPair
+from dpnegf.band.inertia_backend import InertiaBackendRuntime, resolve_inertia_backend
+from dpnegf.band.solver_utils import build_spectrum_source, choose_hints, normalize_solver_options
 from dpnegf.band.spectrum import (
     _bisect_rank_intervals,
     _checked_superlu_negative_count,
@@ -152,11 +156,7 @@ class BandGapCalculator:
         self.structure_options.setdefault("periodic_length", None)
         self.occupation_options.setdefault("nel_atom", None)
         self.occupation_options.setdefault("charge", 0.0)
-        for key, value in {
-            "method": "auto", "backend": "superlu", "dense_limit": 1000,
-            "edge_tol": 1e-5, "energy_bounds": [-10.0, 10.0], "energy_shift": None,
-        }.items():
-            self.solver_options.setdefault(key, value)
+        self.solver_options = normalize_solver_options(self.solver_options)
         for key, value in {"initial_nk": 9, "min_nk": 17, "max_nk": 65, "gap_tol": 0.01, "local_refine": False}.items():
             self.k_options.setdefault(key, value)
         for key, value in {"bands_per_side": 4, "all_bands": False, "plot": True,
@@ -271,66 +271,43 @@ class BandGapCalculator:
         return cache_dir / f"{identity}.npz"
 
     def _spectrum_identity(self, kpoint, ranks, occupied, hs_cache_key=None):
-        return _json_fingerprint({
-            "cache_version": _CACHE_VERSION,
-            "algorithm_version": _ALGORITHM_VERSION,
-            "hs_cache_key": self._hs_cache_key if hs_cache_key is None else hs_cache_key,
-            "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
-            "occupied_bands": int(occupied),
-            "band_indices": list(map(int, ranks)),
-            "solver_options": self.solver_options,
-        })
+        from dpnegf.band.bandgap_cache import _spectrum_identity
 
-    def _load_cached_spectrum(self, path, identity, ranks):
-        if path is None or not self.cache_options["use_saved"] or not path.is_file():
-            return None
-        try:
-            with np.load(path, allow_pickle=False) as archive:
-                metadata = json.loads(str(archive["metadata"].item()))
-                if metadata.get("identity") != identity:
-                    return None
-                cached_ranks = np.asarray(archive["band_indices"], dtype=int).tolist()
-                values = np.asarray(archive["eigenvalues_eV"], dtype=float)
-                allowances = np.asarray(archive["band_allowances_eV"], dtype=float)
-                if (
-                    cached_ranks != list(map(int, ranks))
-                    or values.shape != (len(ranks),)
-                    or allowances.shape != (len(ranks),)
-                ):
-                    return None
-                spectrum = {
-                    rank: (float(value), float(allowance))
-                    for rank, value, allowance in zip(ranks, values, allowances)
-                }
-                return spectrum, float(metadata["allowance_eV"]), metadata["solver"], int(metadata["inertia_probes"])
-        except Exception as exc:
-            log.warning("Ignoring unreadable per-k spectrum cache %s: %s", path, exc)
-            return None
+        method = getattr(self, "_resolved_method", self.solver_options["method"])
+        plan = getattr(self, "_backend_plan", None)
+        selected = plan.selected if plan is not None else self.solver_options["backend"]
+        return _spectrum_identity(
+            kpoint, ranks, occupied,
+            self._hs_cache_key if hs_cache_key is None else hs_cache_key,
+            self.solver_options, resolved_method=method, selected_backend=selected,
+        )
 
-    def _save_cached_spectrum(self, path, identity, spectrum, ranks, allowance, solver, probes):
+    def _load_cached_spectrum(self, path, identity, ranks, *, metadata_out=None):
+        if path is None or not self.cache_options["use_saved"]:
+            return None
+        from dpnegf.band.bandgap_cache import _load_cached_spectrum
+
+        return _load_cached_spectrum(path, identity, ranks, metadata_out=metadata_out)
+
+    def _save_cached_spectrum(
+        self, path, identity, spectrum, ranks, allowance, solver, probes,
+        *, statistics=None,
+    ):
         if path is None or not self.cache_options["save"]:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        metadata = {
-            "identity": identity,
-            "allowance_eV": float(allowance),
-            "solver": str(solver),
-            "inertia_probes": int(probes),
-        }
-        temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
-        try:
-            with temporary.open("wb") as stream:
-                np.savez_compressed(
-                    stream,
-                    metadata=np.asarray(json.dumps(metadata, sort_keys=True)),
-                    band_indices=np.asarray(ranks, dtype=int),
-                    eigenvalues_eV=np.asarray([spectrum[rank][0] for rank in ranks], dtype=float),
-                    band_allowances_eV=np.asarray([spectrum[rank][1] for rank in ranks], dtype=float),
-                )
-            os.replace(temporary, path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        if statistics is not None and not statistics["spectrum_reusable"]:
+            return
+        from dpnegf.band.bandgap_cache import _save_cached_spectrum
+
+        plan = self._backend_plan
+        _save_cached_spectrum(
+            path, identity, spectrum, ranks, allowance, solver, probes,
+            solver_options=self.solver_options, resolved_method=self._resolved_method,
+            selected_backend=plan.selected,
+            actual_inertia_backend=(
+                statistics["actual_inertia_backend"] if statistics is not None else None
+            ),
+        )
 
     def _cache_key(self, atoms, mode, axis, source_fingerprint):
         explicit_cutoffs = self.atomic_data_options
@@ -665,33 +642,51 @@ class BandGapCalculator:
         if self.output_options["all_bands"] and method != "dense":
             raise ValueError("The selected automatic solver is sparse; all_bands requires dimension <= dense_limit or method='dense'.")
         self._resolved_method = method
+        self._backend_plan = resolve_inertia_backend(
+            dimension=dimension, method=method, solver_options=self.solver_options,
+        )
+        self.runtime = InertiaBackendRuntime(self._backend_plan)
         use_hr2hk = method == "dense" and self._prepare_hr2hk(h_blocks, s_blocks, model_metadata)
+        matrix_pair = None
+        if not use_hr2hk:
+            matrix_pair = BlochMatrixPair(
+                h_blocks, s_blocks, atom_norbs,
+                mode=self.solver_options["bloch_assembly"], runtime=self.runtime,
+            )
 
-        def solve(kpoint, shift_hint=None):
-            if use_hr2hk:
-                h = self._hr2hk_fourier(kpoint)
-            else:
-                h = self._assemble_sparse_blocks(h_blocks, atom_norbs, kpoint)
-            if s_blocks is None:
-                s = sparse.eye(dimension, dtype=np.complex128, format="csr")
-            elif use_hr2hk:
-                s = self._hr2hk_fourier(kpoint, overlap=True)
-            else:
-                s = self._assemble_sparse_blocks(s_blocks, atom_norbs, kpoint)
-            self._check_hermitian(h, "H")
-            self._check_hermitian(s, "S")
-            if method == "dense":
-                spectrum, allowance = _solve_dense(h, s, ranks)
-                return spectrum, allowance, "dense", 0
-            if method == "inertia":
-                spectrum, allowance, probes = _solve_inertia(h, s, ranks, self.solver_options)
-                return spectrum, allowance, "inertia", probes
-            if method == "shift-invert":
-                spectrum, allowance, probes, solver_name = _solve_shift_invert(
-                    h, s, ranks, self.solver_options, shift_hint=shift_hint,
-                )
-                return spectrum, allowance, solver_name, probes
-            raise ValueError(f"Unknown spectrum solver {method!r}.")
+        def solve(kpoint, shift_hint=None, secondary_shift_hint=None):
+            started = time.perf_counter()
+            self.runtime.log_plan(self.solver_options)
+            try:
+                if use_hr2hk:
+                    h = self._hr2hk_fourier(kpoint)
+                    if s_blocks is None:
+                        s = sparse.eye(dimension, dtype=np.complex128, format="csr")
+                    else:
+                        s = self._hr2hk_fourier(kpoint, overlap=True)
+                else:
+                    h, s = matrix_pair.assemble(kpoint)
+                self._check_hermitian(h, "H")
+                self._check_hermitian(s, "S")
+                if method == "dense":
+                    spectrum, allowance = _solve_dense(h, s, ranks)
+                    return spectrum, allowance, "dense", 0
+                if method == "inertia":
+                    spectrum, allowance, probes = _solve_inertia(
+                        h, s, ranks, self.solver_options,
+                        plan=self._backend_plan, stats=self.runtime.stats, runtime=self.runtime,
+                    )
+                    return spectrum, allowance, "inertia", probes
+                if method == "shift-invert":
+                    spectrum, allowance, probes, solver_name = _solve_shift_invert(
+                        h, s, ranks, self.solver_options, shift_hint=shift_hint,
+                        plan=self._backend_plan, stats=self.runtime.stats, runtime=self.runtime,
+                        secondary_shift_hint=secondary_shift_hint,
+                    )
+                    return spectrum, allowance, solver_name, probes
+                raise ValueError(f"Unknown spectrum solver {method!r}.")
+            finally:
+                self.runtime.stats.solver_seconds += time.perf_counter() - started
 
         return occupied, ranks, solve
 
@@ -895,8 +890,10 @@ class BandGapCalculator:
         from dpnegf.band.bandgap_cache import bandgap_result_identity
 
         bands_metadata = {
-            "schema_version": 1,
+            "schema_version": 2,
             "bandgap_result_identity": bandgap_result_identity(result),
+            "spectrum_source": result["spectrum_source"],
+            "spectrum_reusable": result["spectrum_reusable"],
         }
         np.savez_compressed(
             self.results_path / "bands.npz", kpoints_fractional=kpoints,
@@ -999,6 +996,7 @@ class BandGapCalculator:
 
     def compute(self):
         """Compute and return a JSON-compatible result dictionary."""
+        self._gap_stage_started = time.perf_counter()
         try:
             from threadpoolctl import threadpool_limits
         except ImportError:
@@ -1017,7 +1015,9 @@ class BandGapCalculator:
         self._hs_cache_key = cache_key
         self._legacy_hs_cache_keys = []
         self._cache_legacy_keys = []
+        hs_load_started = time.perf_counter()
         cached = self._load_cached_blocks(cache_path, cache_key)
+        hs_load_seconds = time.perf_counter() - hs_load_started
         cache_hit = cached is not None
         content_hit = False
         if cache_hit:
@@ -1076,24 +1076,27 @@ class BandGapCalculator:
         occupied, ranks, solve = self._make_solver(
             h_blocks, s_blocks, atom_norbs, model_metadata,
         )
+        self.runtime.stats.hs_load_seconds += hs_load_seconds
         log.info(
             "cal_bandgap: %d orbitals, %.4g electrons, %d occupied bands; solving bands %d..%d; spectrum solver: %s.",
             sum(atom_norbs), self._electron_count, occupied, ranks[0], ranks[-1], self._resolved_method,
         )
-        five_point_requested = self.effective_mass_options["sampling_strategy"] == "five_point"
-        five_point_isolated = five_point_requested and bool(content_hit or self._legacy_hs_cache_keys)
-        five_point_hs_content = None
-        five_point_spectrum_source = None
-        if five_point_requested:
-            from dpnegf.band.bandgap_cache import hs_blocks_content_fingerprint
+        isolation_required = bool(content_hit or self._legacy_hs_cache_keys)
+        from dpnegf.band.bandgap_cache import hs_blocks_content_fingerprint
 
-            five_point_hs_content = hs_blocks_content_fingerprint(h_blocks, s_blocks)
-            five_point_spectrum_source = _json_fingerprint({
-                "hs_content_fingerprint": five_point_hs_content,
-                "solver_options": self.solver_options,
-                "occupied_bands": occupied,
-                "five_point_isolated": five_point_isolated,
-            })
+        hs_content = hs_blocks_content_fingerprint(h_blocks, s_blocks)
+        spectrum_source = build_spectrum_source(
+            hs_content_fingerprint=hs_content,
+            solver_options=self.solver_options,
+            occupied_bands=occupied,
+            band_indices=ranks,
+            atom_norbs=atom_norbs,
+            resolved_method=self._resolved_method,
+            resolved_backend=self._backend_plan.selected,
+            five_point_isolated=isolation_required,
+        )
+        five_point_isolated = isolation_required
+        five_point_hs_content = hs_content
         self._five_point_evaluations = {}
         solver_names = set()
         spectrum_cache_counts = {"hits": 0, "misses": 0, "migrations": 0}
@@ -1112,17 +1115,23 @@ class BandGapCalculator:
             isolated_five_point = source == "effective_mass_five_point" and five_point_isolated
             evaluations = self._five_point_evaluations if isolated_five_point else self._evaluations
             if key not in evaluations:
+                snapshot = self.runtime.stats.snapshot()
+                cache_metadata = {}
                 kpoint = np.asarray(kpoint, dtype=float).round(12)
                 if isolated_five_point:
                     from dpnegf.band.bandgap_cache import five_point_spectrum_identity
 
                     identity = five_point_spectrum_identity(
                         kpoint, ranks, occupied, five_point_hs_content, self.solver_options,
+                        resolved_method=self._resolved_method,
+                        selected_backend=self._backend_plan.selected,
                     )
                 else:
                     identity = self._spectrum_identity(kpoint, ranks, occupied)
                 spectrum_path = self._spectrum_cache_path(identity)
-                cached_spectrum = self._load_cached_spectrum(spectrum_path, identity, ranks)
+                cached_spectrum = self._load_cached_spectrum(
+                    spectrum_path, identity, ranks, metadata_out=cache_metadata,
+                )
                 migrated = False
                 if cached_spectrum is None and not isolated_five_point:
                     for legacy_key in self._legacy_hs_cache_keys:
@@ -1130,32 +1139,43 @@ class BandGapCalculator:
                             kpoint, ranks, occupied, hs_cache_key=legacy_key,
                         )
                         legacy_path = self._spectrum_cache_path(legacy_identity)
-                        cached_spectrum = self._load_cached_spectrum(legacy_path, legacy_identity, ranks)
+                        cached_spectrum = self._load_cached_spectrum(
+                            legacy_path, legacy_identity, ranks, metadata_out=cache_metadata,
+                        )
                         if cached_spectrum is not None:
                             migrated = True
                             spectrum_cache_counts["migrations"] += 1
                             break
                 if cached_spectrum is None:
                     shift_hint = None
+                    secondary_shift_hint = None
                     if self._resolved_method == "shift-invert" and evaluations:
                         nearest = min(evaluations, key=lambda item: abs(item - key))
-                        edge_spectrum = evaluations[nearest]["spectrum"]
-                        shift_hint = 0.5 * (
-                            edge_spectrum[occupied][0] + edge_spectrum[occupied + 1][0]
+                        previous_spectrum = evaluations[nearest]["spectrum"]
+                        shift_hint, secondary_shift_hint = choose_hints(
+                            spectrum=previous_spectrum, ranks=ranks, occ=occupied,
+                            source=source, policy=self.solver_options["shift_hint_policy"],
                         )
-                    spectrum, allowance, solver_name, probes = solve(kpoint, shift_hint=shift_hint)
+                    spectrum, allowance, solver_name, probes = solve(
+                        kpoint, shift_hint=shift_hint,
+                        secondary_shift_hint=secondary_shift_hint,
+                    )
                     spectrum_cache_counts["misses"] += 1
                 else:
                     spectrum, allowance, solver_name, probes = cached_spectrum
                     spectrum_cache_counts["hits"] += 1
                 if cached_spectrum is None or migrated:
+                    statistics = self.runtime.statistics_since(snapshot)
                     self._save_cached_spectrum(
                         spectrum_path, identity, spectrum, ranks, allowance, solver_name, probes,
+                        statistics=statistics,
                     )
                 evaluations[key] = {
                     "spectrum": spectrum, "allowance": float(allowance),
                     "solver": solver_name, "inertia_probes": int(probes),
                     "source": source,
+                    "cache_metadata": cache_metadata,
+                    "solver_statistics": self.runtime.statistics_since(snapshot),
                 }
                 solver_names.add(solver_name)
             return evaluations[key]
@@ -1203,8 +1223,22 @@ class BandGapCalculator:
                 [float(coordinate) if i == axis else 0.0 for i in range(3)]
                 if mode == "periodic" else [0.0, 0.0, 0.0]
             )
+        gap_statistics = self.runtime.statistics()
+        gap_statistics["cached_inertia_backends"] = sorted({
+            item["cache_metadata"]["actual_inertia_backend"]
+            for item in self._evaluations.values()
+            if item["cache_metadata"].get("actual_inertia_backend") is not None
+        })
+        gap_statistics["cached_selected_inertia_backends"] = sorted({
+            item["cache_metadata"]["selected_inertia_backend"]
+            for item in self._evaluations.values()
+            if item["cache_metadata"].get("selected_inertia_backend") is not None
+        })
         result = {
             "algorithm_version": _ALGORITHM_VERSION,
+            "spectrum_source": spectrum_source,
+            "solver_statistics": gap_statistics,
+            "spectrum_reusable": gap_statistics["spectrum_reusable"],
             "structure_mode": mode,
             "gap_type": "periodic_band_gap" if mode == "periodic" else "finite_homo_lumo_gap",
             "periodic_axis": int(axis) if mode == "periodic" else None,
@@ -1311,6 +1345,9 @@ class BandGapCalculator:
         direct_gap = base_edges["minimum_direct_gap_eV"]
         if direct_gap > signed_gap + 1e-9:
             log.info("  minimum direct gap = %.6f eV", direct_gap)
+        result["solver_statistics"]["stage_wall_seconds"] = (
+            time.perf_counter() - self._gap_stage_started
+        )
         self._save_outputs(result)
         if self.output_options["effective_mass"]:
             from dpnegf.band.effective_mass import EffectiveMassCalculator
@@ -1328,7 +1365,7 @@ class BandGapCalculator:
                 mass_calculator = EffectiveMassCalculator(
                     result, evaluate=evaluate, options=self.effective_mass_options,
                     results_path=mass_path, plot=self.output_options["plot"],
-                    spectrum_source=five_point_spectrum_source,
+                    spectrum_source=spectrum_source, runtime=self.runtime,
                 )
                 with threadpool_limits(limits=1) if threadpool_limits is not None else contextlib.nullcontext():
                     result["effective_mass"] = mass_calculator.compute()
