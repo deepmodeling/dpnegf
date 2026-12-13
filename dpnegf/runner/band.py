@@ -279,7 +279,8 @@ class BandGapCalculator:
         return _spectrum_identity(
             kpoint, ranks, occupied,
             self._hs_cache_key if hs_cache_key is None else hs_cache_key,
-            self.solver_options, resolved_method=method, selected_backend=selected,
+            self.solver_options, matrix_identity=self._matrix_identity,
+            resolved_method=method, selected_backend=selected,
         )
 
     def _load_cached_spectrum(self, path, identity, ranks, *, metadata_out=None):
@@ -287,11 +288,14 @@ class BandGapCalculator:
             return None
         from dpnegf.band.bandgap_cache import _load_cached_spectrum
 
-        return _load_cached_spectrum(path, identity, ranks, metadata_out=metadata_out)
+        return _load_cached_spectrum(
+            path, identity, ranks, matrix_identity=self._matrix_identity,
+            metadata_out=metadata_out,
+        )
 
     def _save_cached_spectrum(
         self, path, identity, spectrum, ranks, allowance, solver, probes,
-        *, statistics=None,
+        *, statistics=None, source_metadata=None,
     ):
         if path is None or not self.cache_options["save"]:
             return
@@ -300,13 +304,17 @@ class BandGapCalculator:
         from dpnegf.band.bandgap_cache import _save_cached_spectrum
 
         plan = self._backend_plan
+        if source_metadata is not None:
+            actual_inertia_backend = source_metadata.get("actual_inertia_backend")
+        else:
+            actual_inertia_backend = (
+                statistics["actual_inertia_backend"] if statistics is not None else None
+            )
         _save_cached_spectrum(
             path, identity, spectrum, ranks, allowance, solver, probes,
+            matrix_identity=self._matrix_identity,
             solver_options=self.solver_options, resolved_method=self._resolved_method,
-            selected_backend=plan.selected,
-            actual_inertia_backend=(
-                statistics["actual_inertia_backend"] if statistics is not None else None
-            ),
+            selected_backend=plan.selected, actual_inertia_backend=actual_inertia_backend,
         )
 
     def _cache_key(self, atoms, mode, axis, source_fingerprint):
@@ -1082,9 +1090,11 @@ class BandGapCalculator:
             sum(atom_norbs), self._electron_count, occupied, ranks[0], ranks[-1], self._resolved_method,
         )
         isolation_required = bool(content_hit or self._legacy_hs_cache_keys)
-        from dpnegf.band.bandgap_cache import hs_blocks_content_fingerprint
+        from dpnegf.band.bandgap_cache import build_matrix_identity, hs_blocks_content_fingerprint
 
         hs_content = hs_blocks_content_fingerprint(h_blocks, s_blocks)
+        self._hs_content_fingerprint = hs_content
+        self._matrix_identity = build_matrix_identity(hs_content, atom_norbs)
         spectrum_source = build_spectrum_source(
             hs_content_fingerprint=hs_content,
             solver_options=self.solver_options,
@@ -1123,6 +1133,7 @@ class BandGapCalculator:
 
                     identity = five_point_spectrum_identity(
                         kpoint, ranks, occupied, five_point_hs_content, self.solver_options,
+                        matrix_identity=self._matrix_identity,
                         resolved_method=self._resolved_method,
                         selected_backend=self._backend_plan.selected,
                     )
@@ -1169,6 +1180,7 @@ class BandGapCalculator:
                     self._save_cached_spectrum(
                         spectrum_path, identity, spectrum, ranks, allowance, solver_name, probes,
                         statistics=statistics,
+                        source_metadata=cache_metadata if migrated else None,
                     )
                 evaluations[key] = {
                     "spectrum": spectrum, "allowance": float(allowance),
@@ -1237,6 +1249,7 @@ class BandGapCalculator:
         result = {
             "algorithm_version": _ALGORITHM_VERSION,
             "spectrum_source": spectrum_source,
+            "matrix_identity": self._matrix_identity,
             "solver_statistics": gap_statistics,
             "spectrum_reusable": gap_statistics["spectrum_reusable"],
             "structure_mode": mode,

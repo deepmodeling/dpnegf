@@ -134,6 +134,8 @@ class InertiaBackendRuntime:
         self.active_backend = plan.selected
         self._logged_plan = False
         self._runtime_warning = False
+        self.degraded_reason = None
+        self.degraded_detail = None
 
     def log_plan(self, solver_options):
         if self._logged_plan:
@@ -163,6 +165,10 @@ class InertiaBackendRuntime:
             )
 
     def degrade(self, reason, detail):
+        if self.degraded_reason is not None:
+            return
+        self.degraded_reason = str(reason)
+        self.degraded_detail = str(detail)
         self.active_backend = "superlu"
         self.stats.record_fallback(reason)
         if not self._runtime_warning:
@@ -177,20 +183,25 @@ class InertiaBackendRuntime:
     def statistics(self, values=None):
         stats = self.stats.as_dict() if values is None else values
         reasons = stats.get("fallback_reasons", {})
-        fallback_reason = self.plan.fallback_reason
-        if reasons:
-            runtime_reason = "+".join(sorted(reasons))
-            fallback_reason = runtime_reason if fallback_reason is None else fallback_reason + "+" + runtime_reason
+        persistent_reasons = []
+        if self.plan.fallback_reason is not None:
+            persistent_reasons.append(self.plan.fallback_reason)
+        if self.degraded_reason is not None:
+            persistent_reasons.append(self.degraded_reason)
+        persistent_reasons.extend(sorted(reasons))
+        persistent_reasons = list(dict.fromkeys(persistent_reasons))
+        fallback_reason = "+".join(persistent_reasons) if persistent_reasons else None
+        runtime_degraded = bool(
+            self.degraded_reason is not None or stats.get("runtime_degraded", False)
+        )
         return {
             "requested_inertia_backend": self.plan.requested,
             "selected_inertia_backend": self.plan.selected,
             "actual_inertia_backend": actual_backend(stats),
             "inertia_fallback": bool(fallback_reason),
             "inertia_fallback_reason": fallback_reason,
-            "runtime_degraded": bool(stats.get("runtime_degraded", False)),
-            "spectrum_reusable": not bool(
-                stats.get("runtime_degraded", False) or stats.get("runtime_fallbacks", 0)
-            ),
+            "runtime_degraded": runtime_degraded,
+            "spectrum_reusable": not runtime_degraded,
             "inertia_attempts": int(stats.get("attempts", 0)),
             "inertia_successes": int(stats.get("successes", 0)),
             "inertia_failures": int(stats.get("failures", 0)),

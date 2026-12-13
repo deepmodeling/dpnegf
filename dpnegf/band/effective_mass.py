@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 _ALGORITHM_VERSION = "effective-mass-v1"
 _MASS_CONSTANT_EV_A2 = hbar ** 2 / electron_mass / elementary_charge * 1e20
+_MASS_STATE_VERSION = 3
 _MAX_WINDOW_REFINEMENTS = 2
 
 
@@ -63,12 +64,16 @@ class EffectiveMassCalculator:
                  runtime=None):
         self.bandgap_result = bandgap_result
         self._evaluate = evaluate
-        self.spectrum_source = (
-            spectrum_source or getattr(evaluate, "spectrum_source", None)
-            or bandgap_result.get("spectrum_source")
-        )
         self._runtime = runtime
-        self._custom_evaluator = evaluate is not None and inspection is None
+        self._custom_evaluator = evaluate is not None and runtime is None
+        if evaluate is not None:
+            self.spectrum_source = spectrum_source or getattr(evaluate, "spectrum_source", None)
+            if self.spectrum_source is None:
+                self.spectrum_source = "unstable:" + uuid.uuid4().hex
+        elif inspection is not None:
+            self.spectrum_source = None
+        else:
+            self.spectrum_source = spectrum_source
         self.options = dict(options or {})
         for key, value in {
             "relative_tol": 0.05,
@@ -97,15 +102,8 @@ class EffectiveMassCalculator:
             "algorithm_version": _ALGORITHM_VERSION,
             "options": self.options,
         })
-        legacy_options = dict(self.options)
-        legacy_options.pop("sampling_strategy", None)
-        self._legacy_options_identity = _json_fingerprint({
-            "algorithm_version": _ALGORITHM_VERSION,
-            "options": legacy_options,
-        })
-        if self.options["sampling_strategy"] == "five_point":
-            if self.spectrum_source is None and (inspection is None or evaluate is not None):
-                self.spectrum_source = "unstable:" + uuid.uuid4().hex
+        restored_mode = inspection is not None and evaluate is None
+        if not restored_mode:
             self._update_mass_identity()
 
     @classmethod
@@ -208,7 +206,7 @@ class EffectiveMassCalculator:
         strategy = self.options["sampling_strategy"]
         payload = {
             "algorithm_version": _ALGORITHM_VERSION,
-            "identity_version": "mass-resume-v2",
+            "identity_version": "mass-resume-v3",
             "options": self.options,
             "spectrum_source": self.spectrum_source,
         }
@@ -230,15 +228,26 @@ class EffectiveMassCalculator:
                 ])
         self._options_identity = _json_fingerprint(payload)
 
+    def _invalidate_sampling_context(self):
+        self._seeded_spectra = None
+        self._five_point_sampling_plans = None
+        self._adaptive_pools = {}
+        self._edge_states = {}
+        self._state_loaded = False
+
     def _ensure_evaluator(self):
         if self._evaluate is not None:
             return
         if self.inspection is None or not self.inspection.ready:
             messages = "; ".join(self.inspection.messages) if self.inspection else "No spectrum evaluator was provided."
             raise BandGapNotConvergedError(messages)
-        self._session = BandGapEvaluationSession.from_inspection(self.inspection)
-        self._evaluate = self._session.evaluate
-        self.spectrum_source = self._session.spectrum_source
+        session = BandGapEvaluationSession.from_inspection(self.inspection)
+        previous_source = self.spectrum_source
+        self._session = session
+        self._evaluate = session.evaluate
+        self.spectrum_source = session.spectrum_source
+        if previous_source != self.spectrum_source:
+            self._invalidate_sampling_context()
         self._update_mass_identity()
 
     def _validate_options(self):
@@ -285,56 +294,46 @@ class EffectiveMassCalculator:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Could not read effective-mass state {path}: {exc}") from exc
-        production = self.inspection is not None and not self._custom_evaluator
-        legacy_compatible = (
-            self._custom_evaluator
-            and self.options["sampling_strategy"] in {"adaptive", "nested"}
-            and self.spectrum_source is None
-        )
-        if payload.get("schema_version") != 2 and not legacy_compatible:
+        if payload.get("schema_version") != _MASS_STATE_VERSION:
             log.info("Ignoring effective-mass state without a current numerical-source identity.")
             return
         if payload.get("bandgap_result_identity") != self._bandgap_identity:
             log.info("Ignoring effective-mass state with a different bandgap result.")
             return
-        if self.spectrum_source is not None and payload.get("spectrum_source") != self.spectrum_source:
+        if self.spectrum_source is None or payload.get("spectrum_source") != self.spectrum_source:
             log.info("Ignoring effective-mass state with a different numerical spectrum source.")
             return
         if (
-            self.spectrum_source is not None
-            and (
-                payload.get("spectrum_reusable") is not True
-                or self.bandgap_result.get("spectrum_reusable", True) is not True
-            )
+            payload.get("spectrum_reusable") is not True
+            or self.bandgap_result.get("spectrum_reusable", True) is not True
         ):
             log.info("Ignoring effective-mass state from a non-reusable spectrum calculation.")
             return
-        if production and payload.get("schema_version") != 2:
-            log.info("Ignoring legacy production effective-mass state.")
-            return
-        options_match = payload.get("options_identity") == self._options_identity
-        if self._custom_evaluator and self.options["sampling_strategy"] == "nested":
-            options_match = options_match or payload.get("options_identity") == self._legacy_options_identity
-        if not options_match:
+        if payload.get("options_identity") != self._options_identity:
             log.info("Ignoring effective-mass state with different effective-mass options.")
             return
         self._edge_states = payload.get("edges", {})
 
+    def _spectrum_is_reusable(self):
+        upstream_reusable = self.bandgap_result.get("spectrum_reusable", True) is True
+        runtime = self._session.runtime if self._session is not None else self._runtime
+        if runtime is None:
+            runtime_reusable = True
+        else:
+            runtime_reusable = runtime.statistics().get("spectrum_reusable", False) is True
+        return bool(upstream_reusable and runtime_reusable)
+
     def _persist_state(self, status="running"):
         if self.results_path is None:
             return
-        runtime = self._session.runtime if self._session is not None else self._runtime
-        reusable = self.bandgap_result.get("spectrum_reusable", True)
-        if runtime is not None:
-            reusable = reusable and runtime.statistics()["spectrum_reusable"]
         payload = {
-            "schema_version": 2,
+            "schema_version": _MASS_STATE_VERSION,
             "algorithm_version": _ALGORITHM_VERSION,
             "status": status,
             "bandgap_result_identity": self._bandgap_identity,
             "options_identity": self._options_identity,
             "spectrum_source": self.spectrum_source,
-            "spectrum_reusable": bool(reusable),
+            "spectrum_reusable": self._spectrum_is_reusable(),
             "options": self.options,
             "edges": self._edge_states,
         }
@@ -538,6 +537,8 @@ class EffectiveMassCalculator:
     def _seeded_spectrum_records(self):
         if self._seeded_spectra is not None:
             return self._seeded_spectra
+        if self.inspection is not None and self._session is None and self._evaluate is None:
+            return []
         records = []
         declared_source = self.bandgap_result.get("spectrum_source")
         if (
@@ -565,15 +566,21 @@ class EffectiveMassCalculator:
                 try:
                     with np.load(path, allow_pickle=False) as archive:
                         metadata = json.loads(str(archive["metadata"].item()))
-                        if metadata.get("bandgap_result_identity") != self._bandgap_identity:
-                            raise ValueError("bands.npz does not match the validated bandgap result")
-                        saved_source = metadata.get("spectrum_source")
-                        if saved_source != self.spectrum_source and (
-                            self._session is not None or saved_source is not None
-                        ):
-                            raise ValueError("bands.npz was generated by a different numerical spectrum source")
-                        if self._session is not None and metadata.get("spectrum_reusable") is not True:
-                            raise ValueError("bands.npz contains a non-reusable numerical spectrum")
+                        if self._session is not None:
+                            if metadata.get("schema_version") != 2:
+                                raise ValueError("bands.npz has an unsupported schema version")
+                            if metadata.get("bandgap_result_identity") != self._bandgap_identity:
+                                raise ValueError("bands.npz does not match the validated bandgap result")
+                            if metadata.get("spectrum_source") != self.spectrum_source:
+                                raise ValueError("bands.npz was generated by a different numerical spectrum source")
+                            if metadata.get("spectrum_reusable") is not True:
+                                raise ValueError("bands.npz contains a non-reusable numerical spectrum")
+                        else:
+                            if metadata.get("bandgap_result_identity") != self._bandgap_identity:
+                                raise ValueError("bands.npz does not match the validated bandgap result")
+                            saved_source = metadata.get("spectrum_source")
+                            if saved_source != self.spectrum_source and saved_source is not None:
+                                raise ValueError("bands.npz was generated by a different numerical spectrum source")
                         kpoints = np.asarray(archive["kpoints_fractional"], dtype=float)
                         ranks = np.asarray(archive["band_indices"], dtype=int)
                         energies = np.asarray(archive["eigenvalues_eV"], dtype=float)
@@ -1111,7 +1118,10 @@ class EffectiveMassCalculator:
                     if item["cache_metadata"].get("actual_inertia_backend") is not None
                 })
             result["solver_statistics"] = statistics
-            result["spectrum_reusable"] = result["solver_statistics"]["spectrum_reusable"]
+        reusable = self._spectrum_is_reusable()
+        result["spectrum_reusable"] = reusable
+        if "solver_statistics" in result:
+            result["solver_statistics"]["spectrum_reusable"] = reusable
         self._persist_state(status)
         self._save_outputs(result)
         return result

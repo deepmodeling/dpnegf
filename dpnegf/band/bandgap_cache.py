@@ -28,7 +28,7 @@ from dpnegf.band.spectrum import (
 log = logging.getLogger(__name__)
 
 _CACHE_VERSION = 2
-_SPECTRUM_CACHE_VERSION = 3
+_SPECTRUM_CACHE_VERSION = 4
 _ALGORITHM_VERSION = "realspace-blocks-v3"
 _BANDGAP_STATE_VERSION = 1
 _HS_CACHE_ABS_TOL = 5e-5
@@ -78,7 +78,7 @@ def bandgap_result_identity(result) -> str:
         "structure_mode", "periodic_axis", "cell_angstrom", "pbc",
         "occupied_bands", "band_indices", "vbm_eV", "vbm_k_fractional",
         "cbm_eV", "cbm_k_fractional", "signed_gap_eV", "gap_status",
-        "converged",
+        "converged", "matrix_identity",
     )
     payload = {key: result.get(key) for key in keys}
     payload["hs_fingerprint"] = (result.get("cache") or {}).get("hs_fingerprint")
@@ -179,10 +179,23 @@ def hs_blocks_content_fingerprint(h_blocks, s_blocks):
     return digest.hexdigest()
 
 
+def build_matrix_identity(hs_content_fingerprint, atom_norbs):
+    """Return the exact identity of the assembled matrix inputs."""
+    from dpnegf.band.solver_utils import stable_fingerprint
+
+    return stable_fingerprint({
+        "version": "matrix-identity-v1",
+        "hs_content_fingerprint": str(hs_content_fingerprint),
+        "atom_norbs": [int(value) for value in atom_norbs],
+    })
+
+
 def five_point_spectrum_identity(
     kpoint, ranks, occupied, hs_content_fingerprint, solver_options,
-    *, resolved_method=None, selected_backend=None,
+    *, matrix_identity, resolved_method=None, selected_backend=None,
 ):
+    if not matrix_identity:
+        raise ValueError("A valid matrix identity is required for numerical spectrum caching.")
     options = normalize_solver_options(solver_options)
     method = resolved_method or options["method"]
     if method == "dense":
@@ -193,6 +206,7 @@ def five_point_spectrum_identity(
         "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
         "algorithm_version": "five-point-local-spectrum-v1",
         "hs_content_fingerprint": hs_content_fingerprint,
+        "matrix_identity": matrix_identity,
         "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
         "occupied_bands": int(occupied),
         "band_indices": list(map(int, ranks)),
@@ -204,8 +218,10 @@ def five_point_spectrum_identity(
 
 def _spectrum_identity(
     kpoint, ranks, occupied, hs_cache_key, solver_options,
-    *, resolved_method=None, selected_backend=None,
+    *, matrix_identity, resolved_method=None, selected_backend=None,
 ) -> str:
+    if not matrix_identity:
+        raise ValueError("A valid matrix identity is required for numerical spectrum caching.")
     options = normalize_solver_options(solver_options)
     method = resolved_method or options["method"]
     if method == "dense":
@@ -216,6 +232,7 @@ def _spectrum_identity(
         "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
         "algorithm_version": _ALGORITHM_VERSION,
         "hs_cache_key": hs_cache_key,
+        "matrix_identity": matrix_identity,
         "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
         "occupied_bands": int(occupied),
         "band_indices": list(map(int, ranks)),
@@ -225,7 +242,7 @@ def _spectrum_identity(
     })
 
 
-def _load_cached_spectrum(path, identity, ranks, *, metadata_out=None):
+def _load_cached_spectrum(path, identity, ranks, *, matrix_identity, metadata_out=None):
     if path is None or not path.is_file():
         return None
     try:
@@ -235,7 +252,9 @@ def _load_cached_spectrum(path, identity, ranks, *, metadata_out=None):
                 return None
             if metadata.get("spectrum_cache_version") != _SPECTRUM_CACHE_VERSION:
                 return None
-            if not metadata.get("spectrum_reusable", True):
+            if metadata.get("matrix_identity") != matrix_identity:
+                return None
+            if metadata.get("spectrum_reusable") is not True:
                 return None
             cached_ranks = np.asarray(archive["band_indices"], dtype=int).tolist()
             values = np.asarray(archive["eigenvalues_eV"], dtype=float)
@@ -261,16 +280,19 @@ def _load_cached_spectrum(path, identity, ranks, *, metadata_out=None):
 
 def _save_cached_spectrum(
     path, identity, spectrum, ranks, allowance, solver, probes, *,
-    solver_options=None, resolved_method=None, selected_backend=None,
+    matrix_identity, solver_options=None, resolved_method=None, selected_backend=None,
     actual_inertia_backend=None, spectrum_reusable=True,
 ):
     if path is None:
         return
+    if not matrix_identity:
+        raise ValueError("A valid matrix identity is required for numerical spectrum caching.")
     options = normalize_solver_options(solver_options)
     path.parent.mkdir(parents=True, exist_ok=True)
     metadata = {
         "identity": identity,
         "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
+        "matrix_identity": matrix_identity,
         "allowance_eV": float(allowance),
         "solver": str(solver),
         "inertia_probes": int(probes),
@@ -531,6 +553,13 @@ class BandGapEvaluationSession:
         if self.method == "auto":
             self.method = "dense" if self.dimension <= int(self.solver_options["dense_limit"]) else "inertia"
         self.hs_content_fingerprint = hs_blocks_content_fingerprint(self.h_blocks, self.s_blocks)
+        self.matrix_identity = build_matrix_identity(self.hs_content_fingerprint, self.atom_norbs)
+        recorded_matrix_identity = bandgap_result.get("matrix_identity")
+        if recorded_matrix_identity is not None and recorded_matrix_identity != self.matrix_identity:
+            raise ValueError(
+                "The bandgap result matrix identity does not match the actual H/S content; "
+                "rerun cal_bandgap before restoring effective mass."
+            )
         cache_metadata = bandgap_result.get("cache") or {}
         self.five_point_isolated = bool(
             cache_metadata.get("content_hit")
@@ -586,7 +615,7 @@ class BandGapEvaluationSession:
         identity = _spectrum_identity(
             kpoint, self.ranks, self.occupied,
             self.hs_cache_key if hs_cache_key is None else hs_cache_key,
-            self.solver_options,
+            self.solver_options, matrix_identity=self.matrix_identity,
             resolved_method=self.method,
             selected_backend=self._backend_plan.selected,
         )
@@ -628,13 +657,15 @@ class BandGapEvaluationSession:
         identity = five_point_spectrum_identity(
             kpoint, self.ranks, self.occupied,
             self.hs_content_fingerprint, self.solver_options,
+            matrix_identity=self.matrix_identity,
             resolved_method=self.method,
             selected_backend=self._backend_plan.selected,
         )
         path = self.spectrum_cache_dir / f"{identity}.npz"
         cache_metadata = {}
         cached = _load_cached_spectrum(
-            path, identity, self.ranks, metadata_out=cache_metadata,
+            path, identity, self.ranks, matrix_identity=self.matrix_identity,
+            metadata_out=cache_metadata,
         ) if self.cache_options["use_saved"] else None
         snapshot = self.runtime.stats.snapshot()
         if cached is None:
@@ -659,7 +690,8 @@ class BandGapEvaluationSession:
             if statistics["spectrum_reusable"]:
                 _save_cached_spectrum(
                     path, identity, spectrum, self.ranks, allowance, solver, probes,
-                    solver_options=self.solver_options, resolved_method=self.method,
+                    solver_options=self.solver_options, matrix_identity=self.matrix_identity,
+                    resolved_method=self.method,
                     selected_backend=self._backend_plan.selected,
                     actual_inertia_backend=statistics["actual_inertia_backend"],
                 )
@@ -701,7 +733,8 @@ class BandGapEvaluationSession:
             path, identity = self._cache_path(kpoint)
             cache_metadata = {}
             cached = _load_cached_spectrum(
-                path, identity, self.ranks, metadata_out=cache_metadata,
+                path, identity, self.ranks, matrix_identity=self.matrix_identity,
+                metadata_out=cache_metadata,
             ) if self.cache_options["use_saved"] else None
             snapshot = self.runtime.stats.snapshot()
             migrated = False
@@ -709,7 +742,8 @@ class BandGapEvaluationSession:
                 for legacy_key in self.legacy_hs_cache_keys:
                     legacy_path, legacy_identity = self._cache_path(kpoint, hs_cache_key=legacy_key)
                     cached = _load_cached_spectrum(
-                        legacy_path, legacy_identity, self.ranks, metadata_out=cache_metadata,
+                        legacy_path, legacy_identity, self.ranks,
+                        matrix_identity=self.matrix_identity, metadata_out=cache_metadata,
                     )
                     if cached is not None:
                         migrated = True
@@ -735,11 +769,16 @@ class BandGapEvaluationSession:
             if self.cache_options["save"] and (cached is None or migrated):
                 statistics = self.runtime.statistics_since(snapshot)
                 if statistics["spectrum_reusable"]:
+                    saved_actual_backend = (
+                        cache_metadata.get("actual_inertia_backend")
+                        if migrated else statistics.get("actual_inertia_backend")
+                    )
                     _save_cached_spectrum(
                         path, identity, spectrum, self.ranks, allowance, solver, probes,
-                        solver_options=self.solver_options, resolved_method=self.method,
+                        solver_options=self.solver_options, matrix_identity=self.matrix_identity,
+                        resolved_method=self.method,
                         selected_backend=self._backend_plan.selected,
-                        actual_inertia_backend=statistics["actual_inertia_backend"],
+                        actual_inertia_backend=saved_actual_backend,
                     )
             self._evaluations[key] = {
                 "kpoint": kpoint,
@@ -795,6 +834,7 @@ def write_bandgap_state(results_path, result, task_options, structure=None,
         "result_identity": bandgap_result_identity(result),
         "hs_cache_file": str(hs_path.absolute()),
         "hs_fingerprint": (result.get("cache") or {}).get("hs_fingerprint"),
+        "matrix_identity": result.get("matrix_identity"),
         "spectrum_cache_dir": str((hs_path.parent / (hs_path.stem + "_spectra")).absolute()),
         "run_config": str(Path(run_config).expanduser().absolute()) if run_config else None,
         "task_options": task_options,
