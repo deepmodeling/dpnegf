@@ -16,7 +16,8 @@ import numpy as np
 from dpnegf.band.bloch_assembler import BlochMatrixPair
 from dpnegf.band.inertia_backend import InertiaBackendRuntime, resolve_inertia_backend
 from dpnegf.band.solver_utils import (
-    build_spectrum_source, choose_hints, normalize_solver_options,
+    DENSE_ASSEMBLY_VERSION, build_spectrum_source, choose_hints,
+    normalize_solver_options,
 )
 from dpnegf.band.spectrum import (
     _solve_dense,
@@ -202,7 +203,7 @@ def five_point_spectrum_identity(
         selected_backend = None
     elif selected_backend is None:
         selected_backend = options["backend"]
-    return _json_fingerprint({
+    payload = {
         "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
         "algorithm_version": "five-point-local-spectrum-v1",
         "hs_content_fingerprint": hs_content_fingerprint,
@@ -213,7 +214,10 @@ def five_point_spectrum_identity(
         "solver_options": options,
         "resolved_method": method,
         "selected_inertia_backend": selected_backend,
-    })
+    }
+    if method == "dense":
+        payload["assembly_version"] = DENSE_ASSEMBLY_VERSION
+    return _json_fingerprint(payload)
 
 
 def _spectrum_identity(
@@ -228,7 +232,7 @@ def _spectrum_identity(
         selected_backend = None
     elif selected_backend is None:
         selected_backend = options["backend"]
-    return _json_fingerprint({
+    payload = {
         "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
         "algorithm_version": _ALGORITHM_VERSION,
         "hs_cache_key": hs_cache_key,
@@ -239,7 +243,10 @@ def _spectrum_identity(
         "solver_options": options,
         "resolved_method": method,
         "selected_inertia_backend": selected_backend,
-    })
+    }
+    if method == "dense":
+        payload["assembly_version"] = DENSE_ASSEMBLY_VERSION
+    return _json_fingerprint(payload)
 
 
 def _load_cached_spectrum(path, identity, ranks, *, matrix_identity, metadata_out=None):
@@ -459,6 +466,12 @@ class BandGapCacheInspector:
                     "vbm_k_fractional", "cbm_k_fractional")
         if any(key not in result for key in required):
             return self._report("cache_invalid", **common)
+        if not result.get("matrix_identity"):
+            messages.append(
+                "The legacy bandgap result does not contain a verifiable matrix identity. "
+                "Rerun cal_bandgap using the trusted H/S cache before restoring effective mass."
+            )
+            return self._report("cache_invalid", ready=False, **common)
 
         task_options = (state or {}).get("task_options")
         config_path = self.run_config
@@ -514,6 +527,10 @@ class BandGapCacheInspector:
         spectrum_dir = hs_path.parent / (hs_path.stem + "_spectra")
         if legacy:
             messages.append("Recovered a legacy converged result using gap.json and the H/S fingerprint.")
+        messages.append(
+            "Matrix identity metadata is present; exact H/S content is verified "
+            "when the evaluation session is created."
+        )
         return self._report(
             "bandgap_converged", ready=True, hs_cache_path=hs_path,
             spectrum_cache_dir=spectrum_dir, **common,

@@ -333,9 +333,9 @@ files and are written under `OUTPUT/results/effective_mass/`:
 ## Resume effective mass from an existing bandgap cache
 
 A completed `output_cli` can be reused without rebuilding the model or running
-the global bandgap search again. Legacy results that predate
-`bandgap_state.json` are also accepted when `gap.json` and the H/S fingerprint
-validate successfully:
+the global bandgap search again. Disk restoration requires a verifiable
+`matrix_identity` in `gap.json`. Legacy results without this field are rejected;
+rerun `cal_bandgap` with the trusted H/S cache before computing effective mass:
 
 ```python
 from dpnegf.band.effective_mass import EffectiveMassCalculator
@@ -352,5 +352,5 @@ local spectra to the shared cache, and does not rewrite `gap.json` or the
 original band-structure outputs. Its own `state.json` supports continuation
 from the last committed local fitting level.
 
-See `docs/cal_bandgap.md` for the full option schema, solver descriptions and
-numerical limitations.
+The complete user-facing option reference is maintained in this README and the
+tracked input schema in `dpnegf/utils/argcheck.py`.

@@ -7,7 +7,11 @@ from scipy.linalg import eigh
 
 import dpnegf.band.inertia_zhetrf as inertia_zhetrf
 import dpnegf.band.spectrum as spectrum_module
-from dpnegf.band.bandgap_cache import BandGapEvaluationSession
+from dpnegf.band.bandgap_cache import (
+    BandGapEvaluationSession,
+    build_matrix_identity,
+    hs_blocks_content_fingerprint,
+)
 from dpnegf.band.effective_mass import EffectiveMassCalculator
 from dpnegf.band.inertia_zhetrf import (
     BackendContractError,
@@ -430,6 +434,9 @@ def test_backend_specific_spectrum_caches_and_effective_mass_recovery(
             "content_hit": True,
         },
     }
+    result["matrix_identity"] = build_matrix_identity(
+        hs_blocks_content_fingerprint(h_blocks, s_blocks), [1, 1],
+    )
     sources = []
     hs_reads = []
     original_load = __import__(

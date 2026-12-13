@@ -654,26 +654,16 @@ class BandGapCalculator:
             dimension=dimension, method=method, solver_options=self.solver_options,
         )
         self.runtime = InertiaBackendRuntime(self._backend_plan)
-        use_hr2hk = method == "dense" and self._prepare_hr2hk(h_blocks, s_blocks, model_metadata)
-        matrix_pair = None
-        if not use_hr2hk:
-            matrix_pair = BlochMatrixPair(
-                h_blocks, s_blocks, atom_norbs,
-                mode=self.solver_options["bloch_assembly"], runtime=self.runtime,
-            )
+        matrix_pair = BlochMatrixPair(
+            h_blocks, s_blocks, atom_norbs,
+            mode=self.solver_options["bloch_assembly"], runtime=self.runtime,
+        )
 
         def solve(kpoint, shift_hint=None, secondary_shift_hint=None):
             started = time.perf_counter()
             self.runtime.log_plan(self.solver_options)
             try:
-                if use_hr2hk:
-                    h = self._hr2hk_fourier(kpoint)
-                    if s_blocks is None:
-                        s = sparse.eye(dimension, dtype=np.complex128, format="csr")
-                    else:
-                        s = self._hr2hk_fourier(kpoint, overlap=True)
-                else:
-                    h, s = matrix_pair.assemble(kpoint)
+                h, s = matrix_pair.assemble(kpoint)
                 self._check_hermitian(h, "H")
                 self._check_hermitian(s, "S")
                 if method == "dense":

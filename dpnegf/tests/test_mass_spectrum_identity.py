@@ -4,9 +4,25 @@ import numpy as np
 import pytest
 
 import dpnegf.band.spectrum as spectrum_module
-from dpnegf.band.bandgap_cache import bandgap_result_identity, write_bandgap_state
-from dpnegf.band.effective_mass import EffectiveMassCalculator
+from dpnegf.band.bandgap_cache import (
+    _json_fingerprint,
+    _spectrum_identity,
+    bandgap_result_identity,
+    build_matrix_identity,
+    hs_blocks_content_fingerprint,
+    load_hs_blocks,
+    write_bandgap_state,
+)
+from dpnegf.band.effective_mass import BandGapNotConvergedError, EffectiveMassCalculator
+from dpnegf.band.solver_utils import normalize_solver_options
 from dpnegf.runner.band import BandGapCalculator
+
+
+def _update_matrix_identity(path, gap):
+    h_blocks, s_blocks, atom_norbs, _ = load_hs_blocks(path / "hs_blocks.npz")
+    content = hs_blocks_content_fingerprint(h_blocks, s_blocks)
+    gap["matrix_identity"] = build_matrix_identity(content, atom_norbs)
+    return gap
 
 
 @pytest.mark.parametrize("strategy", ["adaptive", "nested", "five_point"])
@@ -40,6 +56,7 @@ def test_resume_source(tmp_path, strategy, change):
         "cache": {"hs_fingerprint": "toy"},
         "k_convergence": [{"nk": 17}],
     }
+    _update_matrix_identity(path, gap)
     (path / "gap.json").write_text(json.dumps(gap))
 
     def run(backend, tolerance, name):
@@ -91,6 +108,7 @@ def _production_case(tmp_path, h_offset=0.0):
         "cbm_k_fractional": [0.0, 0.0, 0.0],
         "cache": {"hs_fingerprint": "toy"}, "k_convergence": [{"nk": 17}],
     }
+    _update_matrix_identity(path, gap)
     (path / "gap.json").write_text(json.dumps(gap))
     options = {
         "method": "inertia", "backend": "superlu", "edge_tol": 1e-5,
@@ -106,6 +124,38 @@ def _production_calculator(path, name="effective_mass", **option_updates):
     return EffectiveMassCalculator.from_bandgap_cache(
         path, options=options, results_path=path / name,
     )
+
+
+def _legacy_spectrum_identity(method):
+    options = normalize_solver_options({"method": method})
+    selected_backend = None if method == "dense" else options["backend"]
+    return _json_fingerprint({
+        "spectrum_cache_version": 4,
+        "algorithm_version": "realspace-blocks-v3",
+        "hs_cache_key": "toy",
+        "matrix_identity": "matrix",
+        "kpoint_fractional": [0.0, 0.0, 0.0],
+        "occupied_bands": 1,
+        "band_indices": [1, 2],
+        "solver_options": options,
+        "resolved_method": method,
+        "selected_inertia_backend": selected_backend,
+    })
+
+
+@pytest.mark.parametrize("method", ["dense", "shift-invert"])
+def test_dense_assembly_version_invalidates_only_dense_spectra(method):
+    options = normalize_solver_options({"method": method})
+    selected_backend = None if method == "dense" else options["backend"]
+    identity = _spectrum_identity(
+        [0.0, 0.0, 0.0], [1, 2], 1, "toy", options,
+        matrix_identity="matrix", resolved_method=method,
+        selected_backend=selected_backend,
+    )
+    if method == "dense":
+        assert identity != _legacy_spectrum_identity(method)
+    else:
+        assert identity == _legacy_spectrum_identity(method)
 
 
 def test_matching_converged_state_adds_no_solver_calls(tmp_path, monkeypatch):
@@ -154,6 +204,8 @@ def test_changed_hs_content_invalidates_mass_with_same_band_edges(tmp_path):
     BandGapCalculator._write_cached_blocks(
         path / "hs_blocks.npz", "toy", h, {"0_0_0_0_0": np.eye(4)}, [4], {},
     )
+    _update_matrix_identity(path, gap)
+    (path / "gap.json").write_text(json.dumps(gap))
     write_bandgap_state(
         path, gap,
         {"solver_options": {
@@ -173,6 +225,8 @@ def test_changed_hs_content_invalidates_mass_with_same_band_edges(tmp_path):
     BandGapCalculator._write_cached_blocks(
         clean_path / "hs_blocks.npz", "toy", h, {"0_0_0_0_0": np.eye(4)}, [4], {},
     )
+    _update_matrix_identity(clean_path, clean_gap)
+    (clean_path / "gap.json").write_text(json.dumps(clean_gap))
     write_bandgap_state(
         clean_path, clean_gap,
         {"solver_options": {
@@ -207,6 +261,31 @@ def test_mismatched_bands_pool_is_ignored(tmp_path):
     calculator = _production_calculator(path)
     calculator._ensure_evaluator()
     assert calculator._seeded_spectrum_records() == []
+
+
+def test_disk_restore_rejects_legacy_gap_without_matrix_identity(tmp_path):
+    path, gap = _production_case(tmp_path)
+    changed_h = {
+        "0_0_0_0_0": np.diag([-4.0, -1.0, 2.0, 4.0]),
+        "0_0_0_0_1": np.diag([0.0, 0.5, -0.5, 0.0]),
+    }
+    BandGapCalculator._write_cached_blocks(
+        path / "hs_blocks.npz", "toy", changed_h,
+        {"0_0_0_0_0": np.eye(4)}, [4], {},
+    )
+    gap.pop("matrix_identity")
+    (path / "gap.json").write_text(json.dumps(gap))
+    write_bandgap_state(path, gap, {"solver_options": {
+        "method": "inertia", "backend": "superlu", "edge_tol": 1e-5,
+        "energy_bounds": [-5.0, 5.0],
+    }})
+    calculator = _production_calculator(path)
+    inspection = calculator.inspect_cache()
+    assert inspection.stage == "cache_invalid"
+    assert inspection.ready is False
+    assert any("matrix identity" in message for message in inspection.messages)
+    with pytest.raises(BandGapNotConvergedError, match="matrix identity"):
+        calculator.compute()
 
 
 def test_legacy_production_state_cannot_bypass_source_check(tmp_path):

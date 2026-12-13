@@ -19,7 +19,10 @@ from dpnegf.band.effective_mass import EffectiveMassCalculator as Mass
 from dpnegf.band.inertia_backend import InertiaBackendRuntime, resolve_inertia_backend
 from dpnegf.runner.band import BandGapCalculator as Gap
 from dpnegf.tests.test_effective_mass_five_point import _evaluator, _result
-from dpnegf.tests.test_mass_spectrum_identity import _production_case
+from dpnegf.tests.test_mass_spectrum_identity import (
+    _production_case,
+    _update_matrix_identity,
+)
 
 
 ROOT = Path(dpnegf.__file__).resolve().parents[1]
@@ -43,6 +46,7 @@ def blocks(path, t=0.25, u=0.0, key="toy", aliases=()):
 
 
 def save(path, gap):
+    _update_matrix_identity(path, gap)
     (path / "gap.json").write_text(json.dumps(gap))
     write_bandgap_state(path, gap, DENSE)
 
@@ -233,6 +237,7 @@ def test_near_alias(tmp_path):
     read()
     blocks(path, t=0.25001, key="next", aliases=["toy"])
     gap["cache"].update(hs_fingerprint="next", legacy_hs_fingerprints=["toy"])
+    _update_matrix_identity(path, gap)
     energy, counts = read()
     assert energy == pytest.approx(1.50002, abs=1e-12)
     assert counts == dict(hits=0, misses=1, migrations=0)

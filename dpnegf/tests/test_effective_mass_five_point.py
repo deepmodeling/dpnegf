@@ -457,7 +457,7 @@ def test_five_point_schema_and_cli_band_edge_dispatch():
     assert any(abs(key - 0.4) < 1e-5 for key in calculator._evaluations)
 
 
-def test_hbn_five_point_diagnostic_resume_preserves_frozen_bandgap(tmp_path):
+def test_hbn_five_point_resume_preserves_frozen_bandgap(tmp_path):
     pytest.importorskip("dptb")
     results = tmp_path / "results"
     options = {"initial_half_width": 0.05, "sampling_strategy": "five_point"}
@@ -479,10 +479,10 @@ def test_hbn_five_point_diagnostic_resume_preserves_frozen_bandgap(tmp_path):
         },
     ).compute()
     assert result["converged"] is True
-    assert result["effective_mass"]["status"] == "not_converged"
+    assert result["effective_mass"]["status"] == "converged"
     for carrier in ("electron", "hole"):
-        assert result["effective_mass"][carrier]["status"] == "wrong_curvature_sign"
-        assert result["effective_mass"][carrier]["mass_over_m0"] is None
+        assert result["effective_mass"][carrier]["status"] == "converged"
+        assert np.isfinite(result["effective_mass"][carrier]["mass_over_m0"])
     original_gap = (results / "gap.json").read_bytes()
 
     resumed_options = dict(options, relative_tol=0.06)
@@ -490,9 +490,14 @@ def test_hbn_five_point_diagnostic_resume_preserves_frozen_bandgap(tmp_path):
         resumed = EffectiveMassCalculator.from_bandgap_cache(
             results, options=resumed_options,
         ).compute()
-    assert resumed["status"] == "not_converged"
-    assert resumed["electron"]["status"] == "wrong_curvature_sign"
-    assert resumed["hole"]["status"] == "wrong_curvature_sign"
+    assert resumed["status"] == "converged"
+    for carrier in ("electron", "hole"):
+        assert resumed[carrier]["status"] == "converged"
+        np.testing.assert_allclose(
+            resumed[carrier]["mass_over_m0"],
+            result["effective_mass"][carrier]["mass_over_m0"],
+            rtol=1e-9, atol=1e-10,
+        )
     assert resumed["spectrum_cache"]["misses"] == 0
     assert resumed["spectrum_cache"]["hits"] > 0
     assert (results / "gap.json").read_bytes() == original_gap

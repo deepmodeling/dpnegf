@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from dpnegf.band.bandgap_cache import (
     BandGapCacheInspector,
     BandGapEvaluationSession,
     bandgap_result_identity,
+    write_bandgap_state,
     _save_cached_spectrum,
     _spectrum_identity,
     _json_fingerprint,
@@ -440,6 +442,83 @@ def test_periodic_mass_and_standalone_cache_resume_without_model(tmp_path):
     assert resumed["spectrum_cache"]["misses"] == 0
     assert resumed["spectrum_cache"]["hits"] > 0
     assert (results / "gap.json").read_bytes() == original_gap
+
+
+def test_dense_mass_is_consistent_across_cold_warm_and_partial_caches(tmp_path):
+    pytest.importorskip("dptb")
+    mass_options = {"sampling_strategy": "five_point", "position_tol": 0.01}
+
+    def calculate(results, effective_mass):
+        return BandGapCalculator(
+            structure=str(HBN_STRUCTURE), checkpoint=str(HBN_CHECKPOINT),
+            pbc=[False, False, True], results_path=str(results),
+            task_options={
+                "structure_options": {
+                    "mode": "periodic", "pbc": [False, False, True],
+                    "periodic_length": 4.0,
+                },
+                "occupation_options": {"nel_atom": {"B": 3, "N": 5}},
+                "solver_options": {"method": "dense"},
+                "k_options": {"initial_nk": 3, "min_nk": 3, "max_nk": 5},
+                "output_options": {"plot": False, "effective_mass": effective_mass},
+                "effective_mass_options": mass_options,
+            },
+        ).compute()
+
+    normal_path = tmp_path / "normal"
+    normal = calculate(normal_path, True)
+    assert normal["converged"]
+    reference = normal["effective_mass"]
+
+    warm_calculator = EffectiveMassCalculator.from_bandgap_cache(
+        normal_path, options=mass_options,
+    )
+    warm = warm_calculator.compute()
+    assert warm["spectrum_cache"]["misses"] == 0
+
+    partial_path = tmp_path / "partial"
+    partial_path.mkdir()
+    shutil.copy2(normal_path / "hs_blocks.npz", partial_path / "hs_blocks.npz")
+    partial_gap = calculate(partial_path, False)
+    assert partial_gap["spectrum_source"] == normal["spectrum_source"]
+    partial_calculator = EffectiveMassCalculator.from_bandgap_cache(
+        partial_path, options=mass_options,
+    )
+    partial = partial_calculator.compute()
+    assert partial["spectrum_cache"]["hits"] > 0
+    assert partial["spectrum_cache"]["misses"] > 0
+
+    cold_path = tmp_path / "cold"
+    cold_path.mkdir()
+    for name in ("hs_blocks.npz", "bands.npz"):
+        shutil.copy2(partial_path / name, cold_path / name)
+    cold_gap = json.loads((partial_path / "gap.json").read_text())
+    cold_state = json.loads((partial_path / "bandgap_state.json").read_text())
+    cold_gap["cache"]["path"] = str(cold_path / "hs_blocks.npz")
+    (cold_path / "gap.json").write_text(json.dumps(cold_gap))
+    write_bandgap_state(cold_path, cold_gap, cold_state["task_options"])
+    cold_calculator = EffectiveMassCalculator.from_bandgap_cache(
+        cold_path, options=mass_options,
+    )
+    cold = cold_calculator.compute()
+    assert cold["spectrum_cache"]["hits"] == 0
+    assert cold["spectrum_cache"]["misses"] > 0
+
+    for calculator, restored in (
+        (warm_calculator, warm),
+        (partial_calculator, partial),
+        (cold_calculator, cold),
+    ):
+        assert calculator.spectrum_source == normal["spectrum_source"]
+        assert restored["status"] == reference["status"]
+        for carrier in ("electron", "hole"):
+            assert restored[carrier]["status"] == reference[carrier]["status"]
+            expected = reference[carrier]["mass_over_m0"]
+            actual = restored[carrier]["mass_over_m0"]
+            if expected is None:
+                assert actual is None
+            else:
+                np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
 
 
 def test_cache_inspection_rejects_mismatched_hs_fingerprint(tmp_path):

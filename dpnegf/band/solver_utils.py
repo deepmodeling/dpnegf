@@ -8,6 +8,9 @@ import math
 from numbers import Integral, Real
 
 
+DENSE_ASSEMBLY_VERSION = "bloch-matrix-pair-v1"
+
+
 def normalize_solver_options(options=None):
     result = {
         "method": "auto",
@@ -94,6 +97,8 @@ def build_spectrum_source(
         "resolved_backend": resolved_backend,
         "five_point_isolated": bool(five_point_isolated),
     }
+    if resolved_method == "dense":
+        payload["assembly_version"] = DENSE_ASSEMBLY_VERSION
     return stable_fingerprint(payload)
 
 
