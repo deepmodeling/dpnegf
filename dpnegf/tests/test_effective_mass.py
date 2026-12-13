@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from dpnegf.band.bandgap_cache import (
     BandGapCacheInspector,
     BandGapEvaluationSession,
     bandgap_result_identity,
+    write_bandgap_state,
     _save_cached_spectrum,
     _spectrum_identity,
     _json_fingerprint,
@@ -163,15 +165,56 @@ def test_adaptive_nonparabolic_window_refinement_improves_mass():
     assert abs(result["electron"]["mass_over_m0"] - exact_mass) < abs(history[0]["mass_over_m0"] - exact_mass)
 
 
-def test_adaptive_flat_bands_fall_back_to_nested_diagnosis():
+def test_cached_nested_fit_reuses_nearby_adaptive_samples():
+    base = _quadratic_evaluator()
+    calls = []
+
+    def evaluate(coordinate, source="effective_mass"):
+        calls.append(round(float(coordinate), 12))
+        return base(coordinate, source)
+
+    calculator = EffectiveMassCalculator(
+        _result(), evaluate,
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
+    )
+    edge = calculator._edge_definition("electron")
+    pool = {}
+    calculator._sample_at_offset(edge, pool, 0.051)
+    calls.clear()
+
+    fit = calculator._fit_level(edge, 0.05, 0, 0, pool=pool)
+
+    assert fit["sampling_strategy"] == "nested-cached"
+    assert 0.45 not in calls
+    assert any(item["offset_fractional"] == pytest.approx(0.051) for item in fit["samples"])
+    assert fit["mass_over_m0"] == pytest.approx(_MASS_CONSTANT_EV_A2 / 4.0)
+
+
+def test_adaptive_flat_bands_fall_back_to_nested_diagnosis(tmp_path):
     result = EffectiveMassCalculator(
         _result(),
         _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
         options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
+        results_path=tmp_path, spectrum_source="analytic-flat-v1",
     ).compute()
 
     assert result["electron"]["status"] == "unresolved_curvature"
     assert result["hole"]["status"] == "unresolved_curvature"
+    assert result["electron"]["history"][0]["sampling_strategy"] == "nested-cached"
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["edges"]["electron"]["fallback_to_nested"] is True
+    assert state["edges"]["electron"]["adaptive_pool"]
+
+    resumed = EffectiveMassCalculator(
+        _result(),
+        _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
+        options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
+        results_path=tmp_path, spectrum_source="analytic-flat-v1",
+    )
+    with patch.object(resumed, "_compute_edge_adaptive", side_effect=AssertionError("must stay nested")):
+        repeated = resumed.compute()
+    assert repeated["electron"]["status"] == "unresolved_curvature"
+    assert repeated["hole"]["status"] == "unresolved_curvature"
 
 
 def test_gamma_and_zone_boundary_use_symmetry_without_leaving_half_bz():
@@ -248,7 +291,7 @@ def test_effective_mass_state_resumes_at_next_committed_density_level(tmp_path):
         EffectiveMassCalculator(
             _result(), interrupted,
             options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
-            results_path=tmp_path,
+            results_path=tmp_path, spectrum_source="analytic-quadratic-v1",
         ).compute()
     state = json.loads((tmp_path / "state.json").read_text())
     assert state["edges"]["electron"]["checkpoint"]["next_density_level"] == 1
@@ -257,7 +300,7 @@ def test_effective_mass_state_resumes_at_next_committed_density_level(tmp_path):
     result = EffectiveMassCalculator(
         _result(), evaluate,
         options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
-        results_path=tmp_path,
+        results_path=tmp_path, spectrum_source="analytic-quadratic-v1",
     ).compute()
     assert result["converged"] is True
     assert [item["density_level"] for item in result["electron"]["history"][:3]] == [0, 1, 2]
@@ -270,14 +313,10 @@ def test_converged_edge_is_not_recomputed_when_other_edge_resumes(tmp_path):
     first = EffectiveMassCalculator(
         _result(), _quadratic_evaluator(),
         options={"initial_half_width": 0.05, "sampling_strategy": "nested"}, results_path=tmp_path,
+        spectrum_source="analytic-quadratic-v1",
     ).compute()
     assert first["converged"] is True
     state = json.loads((tmp_path / "state.json").read_text())
-    legacy_options = {key: value for key, value in state["options"].items() if key != "sampling_strategy"}
-    state["options_identity"] = _json_fingerprint({
-        "algorithm_version": _ALGORITHM_VERSION,
-        "options": legacy_options,
-    })
     del state["edges"]["hole"]
     (tmp_path / "state.json").write_text(json.dumps(state))
 
@@ -290,6 +329,7 @@ def test_converged_edge_is_not_recomputed_when_other_edge_resumes(tmp_path):
     second = EffectiveMassCalculator(
         _result(), recording,
         options={"initial_half_width": 0.05, "sampling_strategy": "nested"}, results_path=tmp_path,
+        spectrum_source="analytic-quadratic-v1",
     ).compute()
     assert second["converged"] is True
     assert coordinates
@@ -316,11 +356,17 @@ def test_adaptive_bands_pool_requires_result_identity(tmp_path):
         )
 
     write(bandgap_result_identity(result))
-    calculator = EffectiveMassCalculator(result, inspection=inspection)
+    calculator = EffectiveMassCalculator(
+        result, evaluate=_quadratic_evaluator(), inspection=inspection,
+        spectrum_source="analytic-seed-test",
+    )
     assert len(calculator._seeded_spectrum_records()) == 1
 
     write("stale-result")
-    calculator = EffectiveMassCalculator(result, inspection=inspection)
+    calculator = EffectiveMassCalculator(
+        result, evaluate=_quadratic_evaluator(), inspection=inspection,
+        spectrum_source="analytic-seed-test",
+    )
     assert calculator._seeded_spectrum_records() == []
 
 
@@ -398,6 +444,83 @@ def test_periodic_mass_and_standalone_cache_resume_without_model(tmp_path):
     assert (results / "gap.json").read_bytes() == original_gap
 
 
+def test_dense_mass_is_consistent_across_cold_warm_and_partial_caches(tmp_path):
+    pytest.importorskip("dptb")
+    mass_options = {"sampling_strategy": "five_point", "position_tol": 0.01}
+
+    def calculate(results, effective_mass):
+        return BandGapCalculator(
+            structure=str(HBN_STRUCTURE), checkpoint=str(HBN_CHECKPOINT),
+            pbc=[False, False, True], results_path=str(results),
+            task_options={
+                "structure_options": {
+                    "mode": "periodic", "pbc": [False, False, True],
+                    "periodic_length": 4.0,
+                },
+                "occupation_options": {"nel_atom": {"B": 3, "N": 5}},
+                "solver_options": {"method": "dense"},
+                "k_options": {"initial_nk": 3, "min_nk": 3, "max_nk": 5},
+                "output_options": {"plot": False, "effective_mass": effective_mass},
+                "effective_mass_options": mass_options,
+            },
+        ).compute()
+
+    normal_path = tmp_path / "normal"
+    normal = calculate(normal_path, True)
+    assert normal["converged"]
+    reference = normal["effective_mass"]
+
+    warm_calculator = EffectiveMassCalculator.from_bandgap_cache(
+        normal_path, options=mass_options,
+    )
+    warm = warm_calculator.compute()
+    assert warm["spectrum_cache"]["misses"] == 0
+
+    partial_path = tmp_path / "partial"
+    partial_path.mkdir()
+    shutil.copy2(normal_path / "hs_blocks.npz", partial_path / "hs_blocks.npz")
+    partial_gap = calculate(partial_path, False)
+    assert partial_gap["spectrum_source"] == normal["spectrum_source"]
+    partial_calculator = EffectiveMassCalculator.from_bandgap_cache(
+        partial_path, options=mass_options,
+    )
+    partial = partial_calculator.compute()
+    assert partial["spectrum_cache"]["hits"] > 0
+    assert partial["spectrum_cache"]["misses"] > 0
+
+    cold_path = tmp_path / "cold"
+    cold_path.mkdir()
+    for name in ("hs_blocks.npz", "bands.npz"):
+        shutil.copy2(partial_path / name, cold_path / name)
+    cold_gap = json.loads((partial_path / "gap.json").read_text())
+    cold_state = json.loads((partial_path / "bandgap_state.json").read_text())
+    cold_gap["cache"]["path"] = str(cold_path / "hs_blocks.npz")
+    (cold_path / "gap.json").write_text(json.dumps(cold_gap))
+    write_bandgap_state(cold_path, cold_gap, cold_state["task_options"])
+    cold_calculator = EffectiveMassCalculator.from_bandgap_cache(
+        cold_path, options=mass_options,
+    )
+    cold = cold_calculator.compute()
+    assert cold["spectrum_cache"]["hits"] == 0
+    assert cold["spectrum_cache"]["misses"] > 0
+
+    for calculator, restored in (
+        (warm_calculator, warm),
+        (partial_calculator, partial),
+        (cold_calculator, cold),
+    ):
+        assert calculator.spectrum_source == normal["spectrum_source"]
+        assert restored["status"] == reference["status"]
+        for carrier in ("electron", "hole"):
+            assert restored[carrier]["status"] == reference[carrier]["status"]
+            expected = reference[carrier]["mass_over_m0"]
+            actual = restored[carrier]["mass_over_m0"]
+            if expected is None:
+                assert actual is None
+            else:
+                np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
+
+
 def test_cache_inspection_rejects_mismatched_hs_fingerprint(tmp_path):
     results = tmp_path / "results"
     results.mkdir()
@@ -455,11 +578,15 @@ def test_restored_session_migrates_legacy_spectrum_identity(tmp_path):
     kpoint = np.asarray([0.0, 0.0, 0.1])
     old_identity = _spectrum_identity(
         kpoint, [1, 2], 1, legacy_key, session.solver_options,
+        matrix_identity=session.matrix_identity,
     )
     old_path = session.spectrum_cache_dir / f"{old_identity}.npz"
     old_spectrum = {1: (-0.5, 0.0), 2: (0.5, 0.0)}
     _save_cached_spectrum(
         old_path, old_identity, old_spectrum, [1, 2], 0.0, "dense", 0,
+        matrix_identity=session.matrix_identity,
+        solver_options=session.solver_options, resolved_method=session.method,
+        selected_backend=session._backend_plan.selected,
     )
 
     item = session.evaluate(0.1)

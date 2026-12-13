@@ -1,7 +1,7 @@
 """Python-API tour of the band-gap calculator on a (7,0) carbon nanotube.
 
-Runs the same task as ``input.json`` but through the library interface.  When
-the CLI example has been run first, the H/S block cache and matching per-k
+Runs the same task as ``input_superlu.json`` but through the library interface.
+When the CLI example has been run first, the H/S block cache and matching per-k
 spectra are reused: no model build and no re-solve happens for cached points.
 """
 
@@ -25,7 +25,7 @@ calculator = BandGapCalculator(
         "occupation_options": {"nel_atom": {"C": 4.0}},
         "solver_options": {"method": "shift-invert", "energy_shift": None},
         "output_options": {"effective_mass": True, "plot": True},
-        "effective_mass_options": {"max_refinements": 4, "sampling_strategy": "adaptive"},
+        "effective_mass_options": {"max_refinements": 4, "sampling_strategy": "five_point"},
         "cache_options": {"path": str(CACHE)},
     },
     results_path=str(HERE / "output_api/results"),

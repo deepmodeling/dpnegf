@@ -6,24 +6,31 @@ import hashlib
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from scipy import sparse
 
+from dpnegf.band.bloch_assembler import BlochMatrixPair
+from dpnegf.band.inertia_backend import InertiaBackendRuntime, resolve_inertia_backend
+from dpnegf.band.solver_utils import (
+    DENSE_ASSEMBLY_VERSION, build_spectrum_source, choose_hints,
+    normalize_solver_options,
+)
 from dpnegf.band.spectrum import (
     _solve_dense,
     _solve_inertia,
     _solve_shift_invert,
-    assemble_sparse_blocks,
     check_hermitian,
 )
 
 log = logging.getLogger(__name__)
 
 _CACHE_VERSION = 2
+_SPECTRUM_CACHE_VERSION = 5
+_LEGACY_MIGRATION_VERSION = 2
 _ALGORITHM_VERSION = "realspace-blocks-v3"
 _BANDGAP_STATE_VERSION = 1
 _HS_CACHE_ABS_TOL = 5e-5
@@ -73,7 +80,8 @@ def bandgap_result_identity(result) -> str:
         "structure_mode", "periodic_axis", "cell_angstrom", "pbc",
         "occupied_bands", "band_indices", "vbm_eV", "vbm_k_fractional",
         "cbm_eV", "cbm_k_fractional", "signed_gap_eV", "gap_status",
-        "converged",
+        "converged", "matrix_identity", "edge_scope",
+        "global_extrema_verified", "bandgap_search_performed",
     )
     payload = {key: result.get(key) for key in keys}
     payload["hs_fingerprint"] = (result.get("cache") or {}).get("hs_fingerprint")
@@ -155,19 +163,98 @@ def hs_blocks_within_tolerance(current_h, current_s, cached_h, cached_s):
     return compare_blocks(current_h, cached_h) and compare_blocks(current_s, cached_s)
 
 
-def _spectrum_identity(kpoint, ranks, occupied, hs_cache_key, solver_options) -> str:
-    return _json_fingerprint({
-        "cache_version": _CACHE_VERSION,
-        "algorithm_version": _ALGORITHM_VERSION,
-        "hs_cache_key": hs_cache_key,
-        "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
-        "occupied_bands": int(occupied),
-        "band_indices": list(map(int, ranks)),
-        "solver_options": solver_options,
+def hs_blocks_content_fingerprint(h_blocks, s_blocks):
+    """Hash the exact real-space arrays used to assemble local spectra."""
+    digest = hashlib.sha256()
+    for label, blocks in (("H", h_blocks), ("S", s_blocks)):
+        digest.update(label.encode("ascii"))
+        if blocks is None:
+            digest.update(b"<none>")
+            continue
+        for key in sorted(blocks):
+            array = np.ascontiguousarray(blocks[key])
+            encoded = key.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "little"))
+            digest.update(encoded)
+            digest.update(array.dtype.str.encode("ascii"))
+            digest.update(json.dumps(array.shape).encode("ascii"))
+            digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
+
+
+def build_matrix_identity(hs_content_fingerprint, atom_norbs):
+    """Return the exact identity of the assembled matrix inputs."""
+    from dpnegf.band.solver_utils import stable_fingerprint
+
+    return stable_fingerprint({
+        "version": "matrix-identity-v1",
+        "hs_content_fingerprint": str(hs_content_fingerprint),
+        "atom_norbs": [int(value) for value in atom_norbs],
     })
 
 
-def _load_cached_spectrum(path, identity, ranks):
+def five_point_spectrum_identity(
+    kpoint, ranks, occupied, hs_content_fingerprint, solver_options,
+    *, matrix_identity, resolved_method=None, selected_backend=None,
+):
+    if not matrix_identity:
+        raise ValueError("A valid matrix identity is required for numerical spectrum caching.")
+    options = normalize_solver_options(solver_options)
+    method = resolved_method or options["method"]
+    if method == "dense":
+        selected_backend = None
+    elif selected_backend is None:
+        selected_backend = options["backend"]
+    payload = {
+        "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
+        "algorithm_version": "five-point-local-spectrum-v1",
+        "hs_content_fingerprint": hs_content_fingerprint,
+        "matrix_identity": matrix_identity,
+        "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
+        "occupied_bands": int(occupied),
+        "band_indices": list(map(int, ranks)),
+        "solver_options": options,
+        "resolved_method": method,
+        "selected_inertia_backend": selected_backend,
+    }
+    if method == "dense":
+        payload["assembly_version"] = DENSE_ASSEMBLY_VERSION
+    return _json_fingerprint(payload)
+
+
+def _spectrum_identity(
+    kpoint, ranks, occupied, hs_cache_key, solver_options,
+    *, matrix_identity, resolved_method=None, selected_backend=None,
+) -> str:
+    if not matrix_identity:
+        raise ValueError("A valid matrix identity is required for numerical spectrum caching.")
+    options = normalize_solver_options(solver_options)
+    method = resolved_method or options["method"]
+    if method == "dense":
+        selected_backend = None
+    elif selected_backend is None:
+        selected_backend = options["backend"]
+    payload = {
+        "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
+        "algorithm_version": _ALGORITHM_VERSION,
+        "hs_cache_key": hs_cache_key,
+        "matrix_identity": matrix_identity,
+        "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
+        "occupied_bands": int(occupied),
+        "band_indices": list(map(int, ranks)),
+        "solver_options": options,
+        "resolved_method": method,
+        "selected_inertia_backend": selected_backend,
+    }
+    if method == "dense":
+        payload["assembly_version"] = DENSE_ASSEMBLY_VERSION
+    return _json_fingerprint(payload)
+
+
+def _load_cached_spectrum(
+    path, identity, ranks, *, matrix_identity, metadata_out=None,
+    solver_options=None, resolved_method=None, selected_backend=None,
+):
     if path is None or not path.is_file():
         return None
     try:
@@ -175,6 +262,25 @@ def _load_cached_spectrum(path, identity, ranks):
             metadata = json.loads(str(archive["metadata"].item()))
             if metadata.get("identity") != identity:
                 return None
+            if metadata.get("spectrum_cache_version") != _SPECTRUM_CACHE_VERSION:
+                return None
+            if metadata.get("matrix_identity") != matrix_identity:
+                return None
+            if metadata.get("spectrum_reusable") is not True:
+                return None
+            if solver_options is not None:
+                expected_options = normalize_solver_options(solver_options)
+                expected_method = resolved_method or expected_options["method"]
+                expected_backend = (
+                    None if expected_method == "dense"
+                    else selected_backend or expected_options["backend"]
+                )
+                if (
+                    metadata.get("solver_options") != expected_options
+                    or metadata.get("resolved_method") != expected_method
+                    or metadata.get("selected_inertia_backend") != expected_backend
+                ):
+                    return None
             cached_ranks = np.asarray(archive["band_indices"], dtype=int).tolist()
             values = np.asarray(archive["eigenvalues_eV"], dtype=float)
             allowances = np.asarray(archive["band_allowances_eV"], dtype=float)
@@ -182,27 +288,50 @@ def _load_cached_spectrum(path, identity, ranks):
                 cached_ranks != list(map(int, ranks))
                 or values.shape != (len(ranks),)
                 or allowances.shape != (len(ranks),)
+                or not np.all(np.isfinite(values))
+                or not np.all(np.isfinite(allowances))
+                or not np.all(allowances >= 0.0)
             ):
+                return None
+            allowance = float(metadata["allowance_eV"])
+            if not np.isfinite(allowance) or allowance < 0.0:
                 return None
             spectrum = {
                 rank: (float(value), float(allowance))
                 for rank, value, allowance in zip(ranks, values, allowances)
             }
+            if metadata_out is not None:
+                metadata_out.clear()
+                metadata_out.update(metadata)
             return spectrum, float(metadata["allowance_eV"]), metadata["solver"], int(metadata["inertia_probes"])
     except Exception as exc:
         log.warning("Ignoring unreadable per-k spectrum cache %s: %s", path, exc)
         return None
 
 
-def _save_cached_spectrum(path, identity, spectrum, ranks, allowance, solver, probes):
+def _save_cached_spectrum(
+    path, identity, spectrum, ranks, allowance, solver, probes, *,
+    matrix_identity, solver_options=None, resolved_method=None, selected_backend=None,
+    actual_inertia_backend=None, spectrum_reusable=True,
+):
     if path is None:
         return
+    if not matrix_identity:
+        raise ValueError("A valid matrix identity is required for numerical spectrum caching.")
+    options = normalize_solver_options(solver_options)
     path.parent.mkdir(parents=True, exist_ok=True)
     metadata = {
         "identity": identity,
+        "spectrum_cache_version": _SPECTRUM_CACHE_VERSION,
+        "matrix_identity": matrix_identity,
         "allowance_eV": float(allowance),
         "solver": str(solver),
         "inertia_probes": int(probes),
+        "solver_options": options,
+        "resolved_method": resolved_method or options["method"],
+        "selected_inertia_backend": selected_backend,
+        "actual_inertia_backend": actual_inertia_backend,
+        "spectrum_reusable": bool(spectrum_reusable),
     }
     temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
     try:
@@ -337,6 +466,42 @@ class BandGapCacheInspector:
         except (OSError, json.JSONDecodeError) as exc:
             return self._report("cache_invalid", messages=[f"Could not read gap.json: {exc}"], legacy=legacy)
 
+        migration = (result.get("cache") or {}).get("legacy_migration")
+        if migration:
+            marker_path = self.results_dir / "migration_complete.json"
+            try:
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return self._report(
+                    "cache_invalid", bandgap_result=result, legacy=legacy,
+                    messages=[
+                        "This output was produced by an older or incomplete legacy migration. "
+                        "Use a new output directory."
+                    ],
+                )
+            if (
+                migration.get("migration_version") != _LEGACY_MIGRATION_VERSION
+                or marker.get("migration_version") != _LEGACY_MIGRATION_VERSION
+                or marker.get("schema_version") != 1
+                or marker.get("status") != "complete"
+                or not migration.get("migration_identity")
+                or marker.get("migration_identity") != migration.get("migration_identity")
+                or marker.get("matrix_identity") != result.get("matrix_identity")
+            ):
+                return self._report(
+                    "cache_invalid", bandgap_result=result, legacy=legacy,
+                    messages=[
+                        "Legacy migration metadata or its completion marker is invalid. "
+                        "Use a new output directory."
+                    ],
+                )
+        if state is not None and state.get("matrix_identity") is not None:
+            if state["matrix_identity"] != result.get("matrix_identity"):
+                return self._report(
+                    "cache_invalid", bandgap_result=result, legacy=False,
+                    messages=["Bandgap state and gap.json disagree about the matrix identity."],
+                )
+
         converged = bool(result.get("converged", False))
         if state is not None:
             expected_stage = "bandgap_converged" if converged else "bandgap_not_converged"
@@ -361,6 +526,12 @@ class BandGapCacheInspector:
                     "vbm_k_fractional", "cbm_k_fractional")
         if any(key not in result for key in required):
             return self._report("cache_invalid", **common)
+        if not result.get("matrix_identity"):
+            messages.append(
+                "The legacy bandgap result does not contain a verifiable matrix identity. "
+                "Rerun cal_bandgap using the trusted H/S cache before restoring effective mass."
+            )
+            return self._report("cache_invalid", ready=False, **common)
 
         task_options = (state or {}).get("task_options")
         config_path = self.run_config
@@ -416,6 +587,10 @@ class BandGapCacheInspector:
         spectrum_dir = hs_path.parent / (hs_path.stem + "_spectra")
         if legacy:
             messages.append("Recovered a legacy converged result using gap.json and the H/S fingerprint.")
+        messages.append(
+            "Matrix identity metadata is present; exact H/S content is verified "
+            "when the evaluation session is created."
+        )
         return self._report(
             "bandgap_converged", ready=True, hs_cache_path=hs_path,
             spectrum_cache_dir=spectrum_dir, **common,
@@ -442,15 +617,11 @@ class BandGapEvaluationSession:
         self.ranks = [int(rank) for rank in bandgap_result["band_indices"]]
         self.hs_cache_key = bandgap_result["cache"]["hs_fingerprint"]
         self.legacy_hs_cache_keys = list(bandgap_result["cache"].get("legacy_hs_fingerprints", []))
-        self.solver_options = dict(task_options.get("solver_options") or {})
-        for key, value in {
-            "method": "auto", "backend": "superlu", "dense_limit": 1000,
-            "edge_tol": 1e-5, "energy_bounds": [-10.0, 10.0], "energy_shift": None,
-        }.items():
-            self.solver_options.setdefault(key, value)
+        self.solver_options = normalize_solver_options(task_options.get("solver_options") or {})
         self.cache_options = dict(task_options.get("cache_options") or {})
         self.cache_options.setdefault("use_saved", True)
         self.cache_options.setdefault("save", True)
+        load_started = time.perf_counter()
         self.h_blocks, self.s_blocks, self.atom_norbs, self.model_metadata = load_hs_blocks(
             self.hs_cache_path, expected_key=self.hs_cache_key,
         )
@@ -458,7 +629,43 @@ class BandGapEvaluationSession:
         self.method = self.solver_options["method"]
         if self.method == "auto":
             self.method = "dense" if self.dimension <= int(self.solver_options["dense_limit"]) else "inertia"
+        self.hs_content_fingerprint = hs_blocks_content_fingerprint(self.h_blocks, self.s_blocks)
+        self.matrix_identity = build_matrix_identity(self.hs_content_fingerprint, self.atom_norbs)
+        recorded_matrix_identity = bandgap_result.get("matrix_identity")
+        if recorded_matrix_identity is not None and recorded_matrix_identity != self.matrix_identity:
+            raise ValueError(
+                "The bandgap result matrix identity does not match the actual H/S content; "
+                "rerun cal_bandgap before restoring effective mass."
+            )
+        cache_metadata = bandgap_result.get("cache") or {}
+        self.five_point_isolated = bool(
+            cache_metadata.get("content_hit")
+            or cache_metadata.get("migrated_from_hs_fingerprint")
+            or self.legacy_hs_cache_keys
+        )
+        self._backend_plan = resolve_inertia_backend(
+            dimension=self.dimension,
+            method=self.method,
+            solver_options=self.solver_options,
+        )
+        self.runtime = InertiaBackendRuntime(self._backend_plan)
+        self.runtime.stats.hs_load_seconds += time.perf_counter() - load_started
+        self._matrix_pair = BlochMatrixPair(
+            self.h_blocks, self.s_blocks, self.atom_norbs,
+            mode=self.solver_options["bloch_assembly"], runtime=self.runtime,
+        )
+        self.spectrum_source = build_spectrum_source(
+            hs_content_fingerprint=self.hs_content_fingerprint,
+            solver_options=self.solver_options,
+            occupied_bands=self.occupied,
+            band_indices=self.ranks,
+            atom_norbs=self.atom_norbs,
+            resolved_method=self.method,
+            resolved_backend=self._backend_plan.selected,
+            five_point_isolated=self.five_point_isolated,
+        )
         self._evaluations = {}
+        self._five_point_evaluations = {}
         self.cache_counts = {"hits": 0, "misses": 0, "migrations": 0}
 
     @classmethod
@@ -485,30 +692,98 @@ class BandGapEvaluationSession:
         identity = _spectrum_identity(
             kpoint, self.ranks, self.occupied,
             self.hs_cache_key if hs_cache_key is None else hs_cache_key,
-            self.solver_options,
+            self.solver_options, matrix_identity=self.matrix_identity,
+            resolved_method=self.method,
+            selected_backend=self._backend_plan.selected,
         )
         return self.spectrum_cache_dir / f"{identity}.npz", identity
 
-    def _solve(self, kpoint, shift_hint=None):
-        h = assemble_sparse_blocks(self.h_blocks, self.atom_norbs, kpoint)
-        if self.s_blocks is None:
-            s = sparse.eye(self.dimension, dtype=np.complex128, format="csr")
-        else:
-            s = assemble_sparse_blocks(self.s_blocks, self.atom_norbs, kpoint)
+    def _solve(self, kpoint, shift_hint=None, secondary_shift_hint=None):
+        started = time.perf_counter()
+        self.runtime.log_plan(self.solver_options)
+        h, s = self._matrix_pair.assemble(kpoint)
         check_hermitian(h, "H")
         check_hermitian(s, "S")
-        if self.method == "dense":
-            spectrum, allowance = _solve_dense(h, s, self.ranks)
-            return spectrum, allowance, "dense", 0
-        if self.method == "inertia":
-            spectrum, allowance, probes = _solve_inertia(h, s, self.ranks, self.solver_options)
-            return spectrum, allowance, "inertia", probes
-        if self.method == "shift-invert":
-            spectrum, allowance, probes, solver = _solve_shift_invert(
-                h, s, self.ranks, self.solver_options, shift_hint=shift_hint,
+        try:
+            if self.method == "dense":
+                spectrum, allowance = _solve_dense(h, s, self.ranks)
+                return spectrum, allowance, "dense", 0
+            if self.method == "inertia":
+                spectrum, allowance, probes = _solve_inertia(
+                    h, s, self.ranks, self.solver_options,
+                    plan=self._backend_plan, stats=self.runtime.stats, runtime=self.runtime,
+                )
+                return spectrum, allowance, "inertia", probes
+            if self.method == "shift-invert":
+                spectrum, allowance, probes, solver = _solve_shift_invert(
+                    h, s, self.ranks, self.solver_options, shift_hint=shift_hint,
+                    plan=self._backend_plan, stats=self.runtime.stats, runtime=self.runtime,
+                    secondary_shift_hint=secondary_shift_hint,
+                )
+                return spectrum, allowance, solver, probes
+            raise ValueError(f"Unknown spectrum solver {self.method!r}.")
+        finally:
+            self.runtime.stats.solver_seconds += time.perf_counter() - started
+
+    def _evaluate_isolated_five_point(self, coordinate, source):
+        key = float(round(coordinate, 12))
+        if key in self._five_point_evaluations:
+            return self._five_point_evaluations[key]
+        kpoint = np.zeros(3, dtype=float)
+        kpoint[self.axis] = key
+        identity = five_point_spectrum_identity(
+            kpoint, self.ranks, self.occupied,
+            self.hs_content_fingerprint, self.solver_options,
+            matrix_identity=self.matrix_identity,
+            resolved_method=self.method,
+            selected_backend=self._backend_plan.selected,
+        )
+        path = self.spectrum_cache_dir / f"{identity}.npz"
+        cache_metadata = {}
+        cached = _load_cached_spectrum(
+            path, identity, self.ranks, matrix_identity=self.matrix_identity,
+            metadata_out=cache_metadata, solver_options=self.solver_options,
+            resolved_method=self.method, selected_backend=self._backend_plan.selected,
+        ) if self.cache_options["use_saved"] else None
+        snapshot = self.runtime.stats.snapshot()
+        if cached is None:
+            shift_hint = None
+            secondary_shift_hint = None
+            if self.method == "shift-invert" and self._five_point_evaluations:
+                nearest = min(self._five_point_evaluations, key=lambda item: abs(item - key))
+                previous = self._five_point_evaluations[nearest]["spectrum"]
+                shift_hint, secondary_shift_hint = choose_hints(
+                    previous, self.ranks, self.occupied, source,
+                    self.solver_options["shift_hint_policy"],
+                )
+            spectrum, allowance, solver, probes = self._solve(
+                kpoint, shift_hint=shift_hint, secondary_shift_hint=secondary_shift_hint,
             )
-            return spectrum, allowance, solver, probes
-        raise ValueError(f"Unknown spectrum solver {self.method!r}.")
+            self.cache_counts["misses"] += 1
+        else:
+            spectrum, allowance, solver, probes = cached
+            self.cache_counts["hits"] += 1
+        if self.cache_options["save"] and cached is None:
+            statistics = self.runtime.statistics_since(snapshot)
+            if statistics["spectrum_reusable"]:
+                _save_cached_spectrum(
+                    path, identity, spectrum, self.ranks, allowance, solver, probes,
+                    solver_options=self.solver_options, matrix_identity=self.matrix_identity,
+                    resolved_method=self.method,
+                    selected_backend=self._backend_plan.selected,
+                    actual_inertia_backend=statistics["actual_inertia_backend"],
+                )
+        self._five_point_evaluations[key] = {
+            "kpoint": kpoint,
+            "spectrum": spectrum,
+            "allowance": float(allowance),
+            "solver": solver,
+            "inertia_probes": int(probes),
+            "source": source,
+            "cache_metadata": cache_metadata,
+            "solver_statistics": self.runtime.statistics_since(snapshot),
+        }
+        return self._five_point_evaluations[key]
 
     def evaluate(self, coordinate, source="effective_mass"):
         """Evaluate one fractional axial coordinate using the shared cache.
@@ -527,36 +802,65 @@ class BandGapEvaluationSession:
         coordinate = float(coordinate)
         if not -1e-12 <= coordinate <= 0.5 + 1e-12:
             raise ValueError("One-dimensional k coordinates must lie in [0, 0.5].")
+        if source == "effective_mass_five_point" and self.five_point_isolated:
+            return self._evaluate_isolated_five_point(coordinate, source)
         key = float(round(coordinate, 12))
         if key not in self._evaluations:
             kpoint = np.zeros(3, dtype=float)
             kpoint[self.axis] = key
             path, identity = self._cache_path(kpoint)
-            cached = _load_cached_spectrum(path, identity, self.ranks) if self.cache_options["use_saved"] else None
+            cache_metadata = {}
+            cached = _load_cached_spectrum(
+                path, identity, self.ranks, matrix_identity=self.matrix_identity,
+                metadata_out=cache_metadata, solver_options=self.solver_options,
+                resolved_method=self.method, selected_backend=self._backend_plan.selected,
+            ) if self.cache_options["use_saved"] else None
+            snapshot = self.runtime.stats.snapshot()
             migrated = False
             if cached is None and self.cache_options["use_saved"]:
                 for legacy_key in self.legacy_hs_cache_keys:
                     legacy_path, legacy_identity = self._cache_path(kpoint, hs_cache_key=legacy_key)
-                    cached = _load_cached_spectrum(legacy_path, legacy_identity, self.ranks)
+                    cached = _load_cached_spectrum(
+                        legacy_path, legacy_identity, self.ranks,
+                        matrix_identity=self.matrix_identity, metadata_out=cache_metadata,
+                        solver_options=self.solver_options, resolved_method=self.method,
+                        selected_backend=self._backend_plan.selected,
+                    )
                     if cached is not None:
                         migrated = True
                         self.cache_counts["migrations"] += 1
                         break
             if cached is None:
                 shift_hint = None
+                secondary_shift_hint = None
                 if self.method == "shift-invert" and self._evaluations:
                     nearest = min(self._evaluations, key=lambda item: abs(item - key))
-                    spectrum = self._evaluations[nearest]["spectrum"]
-                    shift_hint = 0.5 * (
-                        spectrum[self.occupied][0] + spectrum[self.occupied + 1][0]
+                    previous = self._evaluations[nearest]["spectrum"]
+                    shift_hint, secondary_shift_hint = choose_hints(
+                        previous, self.ranks, self.occupied, source,
+                        self.solver_options["shift_hint_policy"],
                     )
-                spectrum, allowance, solver, probes = self._solve(kpoint, shift_hint=shift_hint)
+                spectrum, allowance, solver, probes = self._solve(
+                    kpoint, shift_hint=shift_hint, secondary_shift_hint=secondary_shift_hint,
+                )
                 self.cache_counts["misses"] += 1
             else:
                 spectrum, allowance, solver, probes = cached
                 self.cache_counts["hits"] += 1
             if self.cache_options["save"] and (cached is None or migrated):
-                _save_cached_spectrum(path, identity, spectrum, self.ranks, allowance, solver, probes)
+                statistics = self.runtime.statistics_since(snapshot)
+                if statistics["spectrum_reusable"]:
+                    saved_actual_backend = (
+                        cache_metadata.get("actual_inertia_backend")
+                        if migrated else statistics.get("actual_inertia_backend")
+                    )
+                    _save_cached_spectrum(
+                        path, identity, spectrum, self.ranks, allowance, solver, probes,
+                        solver_options=self.solver_options, matrix_identity=self.matrix_identity,
+                        resolved_method=self.method,
+                        selected_backend=self._backend_plan.selected,
+                        actual_inertia_backend=saved_actual_backend,
+                    )
             self._evaluations[key] = {
                 "kpoint": kpoint,
                 "spectrum": spectrum,
@@ -564,6 +868,8 @@ class BandGapEvaluationSession:
                 "solver": solver,
                 "inertia_probes": int(probes),
                 "source": source,
+                "cache_metadata": cache_metadata,
+                "solver_statistics": self.runtime.statistics_since(snapshot),
             }
         return self._evaluations[key]
 
@@ -609,6 +915,7 @@ def write_bandgap_state(results_path, result, task_options, structure=None,
         "result_identity": bandgap_result_identity(result),
         "hs_cache_file": str(hs_path.absolute()),
         "hs_fingerprint": (result.get("cache") or {}).get("hs_fingerprint"),
+        "matrix_identity": result.get("matrix_identity"),
         "spectrum_cache_dir": str((hs_path.parent / (hs_path.stem + "_spectra")).absolute()),
         "run_config": str(Path(run_config).expanduser().absolute()) if run_config else None,
         "task_options": task_options,

@@ -732,6 +732,8 @@ def validate_cal_bandgap_options(data):
     """Validate cross-field constraints for the standalone band-gap task."""
     import math
 
+    from dpnegf.band.solver_utils import normalize_solver_options
+
     dtype = data.get("dtype")
     if dtype is not None and dtype != "float32":
         raise ValueError(
@@ -755,18 +757,31 @@ def validate_cal_bandgap_options(data):
             "initial_half_width": None, "max_refinements": 4,
             "sampling_strategy": "adaptive",
         },
-        "cache_options": {"use_saved": True, "save": True, "path": None},
+        "cache_options": {
+            "use_saved": True, "save": True, "path": None,
+            "legacy_path": None, "mode": "normal",
+            "reuse_spectra": True, "verify_band_edges": True,
+        },
     }
     for group_name, fields in defaults.items():
         group = task.setdefault(group_name, {})
         for key, value in fields.items():
             group.setdefault(key, value)
+    task["solver_options"] = normalize_solver_options(task["solver_options"])
     structure = task["structure_options"]
     occupation = task["occupation_options"]
     solver = task["solver_options"]
     k_options = task["k_options"]
     output = task["output_options"]
     effective_mass = task["effective_mass_options"]
+    cache = task["cache_options"]
+    if cache["mode"] not in ("normal", "effective_mass_only"):
+        raise ValueError("cache_options.mode must be 'normal' or 'effective_mass_only'.")
+    if cache["mode"] == "effective_mass_only":
+        if not cache["legacy_path"]:
+            raise ValueError("cache_options.legacy_path is required in effective_mass_only mode.")
+        if not output["effective_mass"]:
+            raise ValueError("effective_mass_only mode requires output_options.effective_mass=true.")
 
     if structure["mode"] not in ("auto", "finite", "periodic"):
         raise ValueError("cal_bandgap.structure_options.mode must be auto, finite, or periodic.")
@@ -828,8 +843,8 @@ def validate_cal_bandgap_options(data):
 
     if solver["method"] not in ("auto", "dense", "inertia", "shift-invert"):
         raise ValueError("solver_options.method must be auto, dense, inertia, or shift-invert.")
-    if solver["backend"] != "superlu":
-        raise ValueError("Only solver_options.backend='superlu' is currently supported.")
+    if solver["backend"] not in ("superlu", "zhetrf"):
+        raise ValueError("solver_options.backend must be 'superlu' or 'zhetrf'.")
     if solver["dense_limit"] < 1:
         raise ValueError("solver_options.dense_limit must be positive.")
     edge_tol = solver["edge_tol"]
@@ -870,8 +885,8 @@ def validate_cal_bandgap_options(data):
         value = effective_mass[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"effective_mass_options.{key} must be finite and positive.")
-    if effective_mass["sampling_strategy"] not in ("nested", "adaptive"):
-        raise ValueError("effective_mass_options.sampling_strategy must be 'nested' or 'adaptive'.")
+    if effective_mass["sampling_strategy"] not in ("nested", "adaptive", "five_point"):
+        raise ValueError("effective_mass_options.sampling_strategy must be 'nested', 'adaptive', or 'five_point'.")
     half_width = effective_mass["initial_half_width"]
     if half_width is not None and (
         isinstance(half_width, bool) or not isinstance(half_width, (int, float))
@@ -1003,7 +1018,9 @@ def cal_bandgap():
             Argument("method", str, optional=True, default="auto",
                      doc="Spectrum solver: auto, dense, inertia, or shift-invert."),
             Argument("backend", str, optional=True, default="superlu",
-                     doc="Sparse factorization backend. SuperLU is the built-in backend."),
+                     doc=("Inertia-counting backend. Supported values are 'superlu' and 'zhetrf'. "
+                          "'zhetrf' uses dense complex Hermitian Bunch-Kaufman factorization "
+                          "subject to memory and dimension limits.")),
             Argument("dense_limit", int, optional=True, default=1000,
                      doc="Largest orbital dimension automatically sent to the dense solver."),
             Argument("edge_tol", [float, int], optional=True, default=1e-5,
@@ -1012,6 +1029,14 @@ def cal_bandgap():
                      doc="Initial energy interval in eV for inertia solving; it expands when needed."),
             Argument("energy_shift", [float, int, None], optional=True, default=None,
                      doc="Optional shift-invert energy hint in eV."),
+            Argument("zhetrf_max_n", int, optional=True, default=3000,
+                     doc="Maximum matrix dimension allowed for the dense Hermitian ZHETRF inertia backend."),
+            Argument("zhetrf_max_workspace_mib", int, optional=True, default=512,
+                     doc="Estimated temporary memory budget in MiB for ZHETRF inertia factorization."),
+            Argument("shift_hint_policy", str, optional=True, default="midgap",
+                     doc="Warm-start shift selection policy: midgap or gap_window."),
+            Argument("bloch_assembly", str, optional=True, default="direct",
+                     doc="Sparse Bloch matrix assembly strategy: direct or grouped."),
         ]),
         Argument("k_options", dict, optional=True, default={}, sub_fields=[
             Argument("initial_nk", int, optional=True, default=9,
@@ -1045,13 +1070,13 @@ def cal_bandgap():
             Argument("absolute_tol", [float, int], optional=True, default=0.01,
                      doc="Absolute effective-mass tolerance in units of the free-electron mass."),
             Argument("position_tol", [float, int], optional=True, default=1e-5,
-                     doc="Fractional axial position tolerance used for band-edge refinement."),
+                     doc="Fractional axial tolerance for band-edge refinement and five-point stationary-position validation."),
             Argument("initial_half_width", [float, int, None], optional=True, default=None,
-                     doc="Initial fractional local fitting half-width; null selects it from the converged k grid."),
+                     doc="Initial fractional local half-width (an upper bound for five_point); null selects it from the converged k grid."),
             Argument("max_refinements", int, optional=True, default=4,
-                     doc="Maximum density refinement level per local fitting window (at least 2)."),
+                     doc="Maximum refinement level: density per nested window, or same-center halvings after the initial five-point template (at least 2)."),
             Argument("sampling_strategy", str, optional=True, default="adaptive",
-                     doc="Local sampling algorithm: nested uses the original 5/9/17 grids; adaptive reuses nonuniform samples with real-vertex validation and nested fallback."),
+                     doc="Local sampling algorithm: nested uses 5/9/17 grids; adaptive reuses nonuniform samples; five_point uses Richardson-extrapolated five-point derivatives, stationary-edge validation, and same-center step halving."),
         ]),
         Argument("cache_options", dict, optional=True, default={}, sub_fields=[
             Argument("use_saved", bool, optional=True, default=True,
@@ -1060,6 +1085,14 @@ def cal_bandgap():
                      doc="Save inferred real-space H/S blocks for reuse."),
             Argument("path", [str, None], optional=True, default=None,
                      doc="Optional cache file path. By default the cache is stored under results_path."),
+            Argument("legacy_path", [str, None], optional=True, default=None,
+                     doc="Legacy cal_bandgap output/results directory used by effective_mass_only recovery."),
+            Argument("mode", str, optional=True, default="normal",
+                     doc="Cache mode: normal or effective_mass_only. The latter skips global bandgap search and migrates an explicit legacy result."),
+            Argument("reuse_spectra", bool, optional=True, default=True,
+                     doc="Migrate legacy per-k spectra after validating their identities against solver_options and bands.npz."),
+            Argument("verify_band_edges", bool, optional=True, default=True,
+                     doc="Verify legacy VBM/CBM positions with fresh real spectra before effective-mass recovery."),
         ]),
     ]
 

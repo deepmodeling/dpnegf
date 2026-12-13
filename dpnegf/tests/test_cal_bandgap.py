@@ -106,6 +106,51 @@ def test_bandgap_schema_defaults_and_rejects_invalid_periodicity():
         })
 
 
+def test_zhetrf_backend_schema_and_python_api():
+    default = normalize_run({
+        "structure": "structure.xyz",
+        "task_options": {"task": "cal_bandgap"},
+    })
+    assert default["task_options"]["solver_options"]["backend"] == "superlu"
+
+    for method in ("auto", "dense", "inertia", "shift-invert"):
+        normalized = normalize_run({
+            "structure": "structure.xyz",
+            "task_options": {
+                "task": "cal_bandgap",
+                "solver_options": {"method": method, "backend": "zhetrf"},
+            },
+        })
+        assert normalized["task_options"]["solver_options"]["backend"] == "zhetrf"
+
+    calculator = BandGapCalculator(
+        structure="unused.xyz",
+        checkpoint=str(HBN_CHECKPOINT),
+        task_options={"solver_options": {"method": "inertia", "backend": "zhetrf"}},
+    )
+    assert calculator.solver_options["backend"] == "zhetrf"
+
+    with pytest.raises(ValueError, match="superlu.*zhetrf"):
+        normalize_run({
+            "structure": "structure.xyz",
+            "task_options": {
+                "task": "cal_bandgap",
+                "solver_options": {"backend": "unknown"},
+            },
+        })
+
+
+def test_cnt_example_solver_inputs_differ_only_in_backend():
+    example = ROOT / "examples/CNT_bandgap"
+    superlu = json.loads((example / "input_superlu.json").read_text())
+    zhetrf = json.loads((example / "input_zhetrf.json").read_text())
+    assert superlu["task_options"]["solver_options"]["backend"] == "superlu"
+    assert zhetrf["task_options"]["solver_options"]["backend"] == "zhetrf"
+    assert superlu["task_options"]["effective_mass_options"]["sampling_strategy"] == "five_point"
+    superlu["task_options"]["solver_options"]["backend"] = "zhetrf"
+    assert superlu == zhetrf
+
+
 def test_structure_options_pbc_selects_the_periodic_axis():
     pytest.importorskip("ase")
     from ase import Atoms
@@ -455,7 +500,7 @@ def test_bandgap_cli_task_writes_reviewable_outputs(tmp_path):
             "task": "cal_bandgap",
             "structure_options": {"mode": "finite"},
             "occupation_options": {"nel_atom": {"B": 3, "N": 5}},
-            "solver_options": {"method": "dense"},
+            "solver_options": {"method": "dense", "backend": "zhetrf"},
             "output_options": {"plot": True},
         }
     }))
@@ -494,9 +539,12 @@ def test_shift_invert_warm_start_seeded_from_nearest_k(monkeypatch):
     hints = []
     original = band_module._solve_shift_invert
 
-    def recording(hamiltonian, overlap, ranks, solver_options, shift_hint=None):
+    def recording(hamiltonian, overlap, ranks, solver_options, shift_hint=None, **kwargs):
         hints.append(shift_hint)
-        return original(hamiltonian, overlap, ranks, solver_options, shift_hint=shift_hint)
+        return original(
+            hamiltonian, overlap, ranks, solver_options,
+            shift_hint=shift_hint, **kwargs,
+        )
 
     monkeypatch.setattr(band_module, "_solve_shift_invert", recording)
     calculator = BandGapCalculator(
@@ -678,7 +726,7 @@ def test_hs_comparison_uses_five_e_minus_five_absolute_tolerance():
     assert not hs_blocks_within_tolerance(h, s, {key: np.zeros((1, 1), dtype=np.float32)}, s)
 
 
-def test_provenance_mismatch_near_hs_reuses_and_migrates_spectra(tmp_path):
+def test_exact_matrix_different_provenance_allows_migration(tmp_path):
     pytest.importorskip("dptb")
     results = tmp_path / "results"
 
@@ -694,12 +742,6 @@ def test_provenance_mismatch_near_hs_reuses_and_migrates_spectra(tmp_path):
     assert first["cache"]["status"] == "miss"
     assert first["cache"]["spectrum_misses"] == 1
     cache_path = results / "hs_blocks.npz"
-    with np.load(cache_path, allow_pickle=False) as archive:
-        arrays = {key: np.array(archive[key], copy=True) for key in archive.files}
-    arrays["h_0"][0, 0] += 4e-5
-    with cache_path.open("wb") as stream:
-        np.savez_compressed(stream, **arrays)
-
     original_version = band_module._package_version
 
     def changed_version(name):
@@ -728,6 +770,46 @@ def test_provenance_mismatch_near_hs_reuses_and_migrates_spectra(tmp_path):
         assert third["cache"]["spectrum_hits"] == 1
         assert third["cache"]["spectrum_misses"] == 0
         assert third["cache"]["spectrum_migrations"] == 0
+
+
+def test_near_matrix_different_content_rejects_migration(tmp_path):
+    pytest.importorskip("dptb")
+    results = tmp_path / "results"
+
+    def calculate():
+        return BandGapCalculator(
+            structure=str(HBN_STRUCTURE), checkpoint=str(HBN_CHECKPOINT),
+            pbc=[False, False, False], results_path=str(results),
+            task_options=_finite_options("dense"),
+        ).compute()
+
+    first = calculate()
+    original_version = band_module._package_version
+    original_predict = BandGapCalculator._predict_blocks
+
+    def changed_version(name):
+        return "test-new-provenance" if name == "dpnegf" else original_version(name)
+
+    def changed_predict(calculator, atoms):
+        h_blocks, s_blocks, atom_norbs, metadata = original_predict(calculator, atoms)
+        h_blocks = {key: np.array(value, copy=True) for key, value in h_blocks.items()}
+        first_key = next(iter(h_blocks))
+        h_blocks[first_key][0, 0] += 4e-5
+        return h_blocks, s_blocks, atom_norbs, metadata
+
+    with (
+        patch("dpnegf.runner.band._package_version", side_effect=changed_version),
+        patch.object(BandGapCalculator, "_predict_blocks", changed_predict),
+    ):
+        second = calculate()
+
+    assert second["cache"]["status"] == "content_verified"
+    assert second["cache"]["content_hit"] is True
+    assert second["cache"]["hs_fingerprint"] != first["cache"]["hs_fingerprint"]
+    assert second["cache"]["spectrum_hits"] == 0
+    assert second["cache"]["spectrum_misses"] == 1
+    assert second["cache"]["spectrum_migrations"] == 0
+    assert second["matrix_identity"] != first["matrix_identity"]
 
 
 def test_provenance_mismatch_with_changed_hs_rejects_old_spectra(tmp_path):

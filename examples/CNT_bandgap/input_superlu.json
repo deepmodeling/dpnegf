@@ -38,10 +38,10 @@
     "effective_mass_options": {
       "relative_tol": 0.05,
       "absolute_tol": 0.01,
-      "position_tol": 1e-05,
+      "position_tol": 1e-02,
       "initial_half_width": null,
       "max_refinements": 4,
-      "sampling_strategy": "adaptive"
+      "sampling_strategy": "five_point"
     },
     "cache_options": {
       "use_saved": true,
