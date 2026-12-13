@@ -10,7 +10,7 @@ from scipy.constants import electron_mass, elementary_charge, hbar
 
 log = logging.getLogger(__name__)
 
-_FIVE_POINT_ALGORITHM_VERSION = "five-point-v4"
+_FIVE_POINT_ALGORITHM_VERSION = "five-point-v5"
 _MASS_CONSTANT_EV_A2 = hbar ** 2 / electron_mass / elementary_charge * 1e20
 _COORDINATE_SCALE = 10 ** 12
 _HALF_ZONE_TICKS = _COORDINATE_SCALE // 2
@@ -19,6 +19,9 @@ _RAPID_SEPARATION_FACTOR = 2.0
 _MULTIBAND_DISPERSION_FACTOR = 2.0
 _MIN_ASYMPTOTIC_ORDER = 2.0
 _CURVATURE_CANCELLATION_LIMIT = 0.1
+_EXTRAPOLATION_ALLOWANCE_FACTOR = 1.25
+_MIN_PHYSICAL_RESIDUAL_ORDER = 2.0
+_MAX_STABLE_RESIDUAL_RATIO = 1.0 / 3.0
 
 
 class _BandWindowError(RuntimeError):
@@ -207,7 +210,7 @@ def assess_band_separation_risk(
     }
 
 
-def assess_multiband_scale(records, rank, center_tick):
+def assess_multiband_scale(records, rank, center_tick, offsets_ticks):
     center_spectrum = records[center_tick]["spectrum"]
     center_energy, center_allowance = center_spectrum[rank]
     center_energy = float(center_energy)
@@ -225,6 +228,33 @@ def assess_multiband_scale(records, rank, center_tick):
     )
     dispersion_allowance += floating
 
+    def symmetric_measurement(band, offset):
+        left_tick = _mapped_tick(center_tick, -abs(offset))
+        right_tick = _mapped_tick(center_tick, abs(offset))
+        left_energy, left_allowance = records[left_tick]["spectrum"][band]
+        right_energy, right_allowance = records[right_tick]["spectrum"][band]
+        if left_tick == right_tick:
+            energy = float(left_energy)
+            allowance = float(left_allowance)
+        else:
+            energy = 0.5 * (float(left_energy) + float(right_energy))
+            allowance = 0.5 * (float(left_allowance) + float(right_allowance))
+        allowance += _FLOAT_ALLOWANCE_FACTOR * max(1.0, abs(energy))
+        return energy, allowance
+
+    def center_extrapolation(band):
+        inner, inner_allowance = symmetric_measurement(band, offsets_ticks[1])
+        outer, outer_allowance = symmetric_measurement(band, offsets_ticks[-1])
+        energy, allowance = records[center_tick]["spectrum"][band]
+        energy = float(energy)
+        allowance = float(allowance) + _FLOAT_ALLOWANCE_FACTOR * max(1.0, abs(energy))
+        residual = (4.0 * inner - outer - 3.0 * energy) / 3.0
+        residual_allowance = (
+            4.0 * inner_allowance / 3.0 + outer_allowance / 3.0 + allowance
+        )
+        return residual, residual_allowance
+
+    target_residual, target_residual_allowance = center_extrapolation(rank)
     diagnostics = []
     for neighbour in sorted(center_spectrum):
         if neighbour == rank or any(
@@ -242,6 +272,9 @@ def assess_multiband_scale(records, rank, center_tick):
             dispersion > 10.0 * dispersion_allowance
             and dispersion > _MULTIBAND_DISPERSION_FACTOR * scale
         )
+        neighbour_residual, neighbour_residual_allowance = center_extrapolation(neighbour)
+        extrapolation_residual = abs(neighbour_residual - target_residual)
+        extrapolation_allowance = target_residual_allowance + neighbour_residual_allowance
         diagnostics.append({
             "neighbor_band_index": int(neighbour),
             "center_separation_eV": float(separation),
@@ -249,6 +282,11 @@ def assess_multiband_scale(records, rank, center_tick):
             "dispersion_allowance_eV": float(dispersion_allowance),
             "dispersion_separation_ratio": float(ratio),
             "multiband_risk": bool(risk),
+            "center_extrapolation_residual_eV": float(extrapolation_residual),
+            "center_extrapolation_allowance_eV": float(extrapolation_allowance),
+            "center_extrapolation_ratio": float(
+                extrapolation_residual / max(extrapolation_allowance, 1e-30)
+            ),
         })
     risky = [item for item in diagnostics if item["multiband_risk"]]
     selected = max(
@@ -258,9 +296,21 @@ def assess_multiband_scale(records, rank, center_tick):
     )
     return {
         "multiband_risk": bool(risky),
+        "multiband_neighbor_band_index": (
+            selected["neighbor_band_index"] if selected is not None else None
+        ),
+        "multiband_center_separation_eV": (
+            selected["center_separation_eV"] if selected is not None else None
+        ),
         "target_dispersion_eV": float(dispersion),
         "dispersion_separation_ratio": (
             selected["dispersion_separation_ratio"] if selected is not None else None
+        ),
+        "center_extrapolation_residual_eV": (
+            selected["center_extrapolation_residual_eV"] if selected is not None else None
+        ),
+        "center_extrapolation_allowance_eV": (
+            selected["center_extrapolation_allowance_eV"] if selected is not None else None
         ),
         "multiband_diagnostics": diagnostics,
     }
@@ -351,20 +401,128 @@ def assess_multiband_resolution(fit, history, options=None):
         return {
             "risk_detected": False,
             "risk_resolved": None,
+            "risk_resolution_reason": None,
             "target_curvature_stable": fit["curvature_stable_within_precision"],
             "band_character_stable": None,
+            "numerical_convergence_verified": bool(
+                fit["curvature_stable_within_precision"]
+                or fit["asymptotic_regime_verified"]
+            ),
+            "physical_resolution_verified": None,
             "additional_refinement_required": False,
         }
 
     stable = fit["curvature_stable_within_precision"]
     asymptotic = fit["asymptotic_regime_verified"]
-    noise_resolved = fit["noise_dominated"] and not fit["near_degenerate_risk"]
-    resolved = bool(stable or asymptotic or noise_resolved)
+    numerical_verified = bool(stable or asymptotic)
+    recent = []
+    for item in reversed(history):
+        if int(item["center_tick"]) != center_tick or not item.get("valid", False):
+            break
+        recent.append(item)
+        if len(recent) == 3:
+            break
+    recent.reverse()
+
+    diagnostics = fit.get("multiband_diagnostics", [])
+    risky = [item for item in diagnostics if item["multiband_risk"]]
+    if not risky and fit["near_degenerate_risk"]:
+        risky = [
+            item for item in diagnostics
+            if item["neighbor_band_index"] == fit.get("neighbor_band_index")
+        ]
+    scale_resolved = not fit["multiband_risk"] and not fit["near_degenerate_risk"]
+    bounded_contracting = bool(risky) and len(recent) >= 2
+    residual_trend = bool(risky) and len(recent) >= 3
+
+    def diagnostic(item, neighbour):
+        return next(
+            (
+                entry for entry in item.get("multiband_diagnostics", [])
+                if entry["neighbor_band_index"] == neighbour
+            ),
+            None,
+        )
+
+    for current in risky:
+        neighbour = current["neighbor_band_index"]
+        residual = current["center_extrapolation_residual_eV"]
+        allowance = current["center_extrapolation_allowance_eV"]
+        previous = diagnostic(recent[-2], neighbour) if len(recent) >= 2 else None
+        bounded = residual <= _EXTRAPOLATION_ALLOWANCE_FACTOR * allowance
+        bounded_contracting = bounded_contracting and bounded
+        if len(recent) == 2:
+            contracting = bool(
+                residual == 0.0
+                and previous["center_extrapolation_residual_eV"] == 0.0
+            )
+        elif len(recent) >= 3:
+            sequence = [diagnostic(item, neighbour) for item in recent]
+            contracting = bool(
+                all(item is not None for item in sequence)
+                and sequence[2]["center_extrapolation_residual_eV"] <= (
+                    _MAX_STABLE_RESIDUAL_RATIO
+                    * sequence[1]["center_extrapolation_residual_eV"]
+                )
+                and sequence[1]["center_extrapolation_residual_eV"] <= (
+                    sequence[0]["center_extrapolation_residual_eV"]
+                )
+            )
+        else:
+            contracting = False
+        bounded_contracting = bounded_contracting and contracting
+
+        if len(recent) < 3:
+            residual_trend = False
+            continue
+        sequence = [diagnostic(item, neighbour) for item in recent]
+        if any(item is None for item in sequence):
+            residual_trend = False
+            continue
+        first, second, third = (
+            item["center_extrapolation_residual_eV"] for item in sequence
+        )
+        previous_change = abs(second - first)
+        current_change = abs(third - second)
+        noise = max(
+            item["center_extrapolation_allowance_eV"] for item in sequence[-2:]
+        )
+        if (
+            previous_change <= noise
+            or current_change <= noise
+            or previous_change <= 0.0
+            or third >= second
+        ):
+            residual_trend = False
+            continue
+        observed_order = -math.log2(current_change / previous_change)
+        residual_trend = residual_trend and observed_order >= _MIN_PHYSICAL_RESIDUAL_ORDER
+
+    physical_verified = bool(
+        scale_resolved or bounded_contracting or residual_trend
+    )
+    resolved = bool(
+        (numerical_verified and (scale_resolved or bounded_contracting))
+        or (asymptotic and residual_trend)
+    )
+    if scale_resolved and numerical_verified:
+        reason = "local_band_scale_resolved"
+    elif residual_trend and asymptotic:
+        reason = "center_extrapolation_trend"
+    elif bounded_contracting and numerical_verified:
+        reason = "center_extrapolation_within_precision"
+    elif not numerical_verified or stable:
+        reason = "unresolved_curvature_trend"
+    else:
+        reason = "unresolved_center_extrapolation"
     return {
         "risk_detected": True,
-        "risk_resolved": resolved,
-        "target_curvature_stable": bool(stable or asymptotic),
+        "risk_resolved": bool(resolved),
+        "risk_resolution_reason": reason,
+        "target_curvature_stable": numerical_verified,
         "band_character_stable": None,
+        "numerical_convergence_verified": numerical_verified,
+        "physical_resolution_verified": physical_verified,
         "additional_refinement_required": not resolved,
     }
 
@@ -444,7 +602,9 @@ def evaluate_five_point_template(
     separation_risk = assess_band_separation_risk(
         records_by_tick, rank, center_tick, offsets_ticks, options,
     )
-    multiband_scale = assess_multiband_scale(records_by_tick, rank, center_tick)
+    multiband_scale = assess_multiband_scale(
+        records_by_tick, rank, center_tick, offsets_ticks,
+    )
 
     floating_allowance = _FLOAT_ALLOWANCE_FACTOR * max(1.0, max(abs(value) for value in energies))
     for sample in samples:
@@ -556,8 +716,11 @@ def evaluate_five_point_template(
         "convergence_evidence": "insufficient_history",
         "risk_detected": False,
         "risk_resolved": None,
+        "risk_resolution_reason": None,
         "target_curvature_stable": False,
         "band_character_stable": None,
+        "numerical_convergence_verified": False,
+        "physical_resolution_verified": None,
         "additional_refinement_required": False,
         "refinement_reason": None,
         "fit_coefficients": [float(center_energy), float(gradient), float(curvature)],
@@ -697,11 +860,18 @@ def _result(edge, fit, history, status, shifts):
         "right_band_separation_eV": fit.get("right_band_separation_eV") if fit else None,
         "band_separation_ratio": fit.get("band_separation_ratio") if fit else None,
         "multiband_risk": fit.get("multiband_risk", False) if fit else False,
+        "multiband_neighbor_band_index": fit.get("multiband_neighbor_band_index") if fit else None,
+        "multiband_center_separation_eV": fit.get("multiband_center_separation_eV") if fit else None,
+        "dispersion_separation_ratio": fit.get("dispersion_separation_ratio") if fit else None,
         "risk_resolved": fit.get("risk_resolved") if fit else None,
+        "risk_resolution_reason": fit.get("risk_resolution_reason") if fit else None,
         "band_character_stable": fit.get("band_character_stable") if fit else None,
+        "center_extrapolation_residual_eV": fit.get("center_extrapolation_residual_eV") if fit else None,
+        "center_extrapolation_allowance_eV": fit.get("center_extrapolation_allowance_eV") if fit else None,
         "curvature_cancellation_ratio": fit.get("curvature_cancellation_ratio") if fit else None,
         "curvature_change_ratio": fit.get("curvature_change_ratio") if fit else None,
         "observed_convergence_order": fit.get("observed_convergence_order") if fit else None,
+        "observed_convergence_order_reliable": fit.get("observed_convergence_order_reliable", False) if fit else False,
         "asymptotic_regime_verified": fit.get("asymptotic_regime_verified", False) if fit else False,
         "noise_dominated": fit.get("noise_dominated", False) if fit else False,
         "convergence_evidence": fit.get("convergence_evidence") if fit else None,

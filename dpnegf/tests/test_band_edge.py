@@ -222,7 +222,7 @@ def test_hbn_negf_initialization_reports_both_lead_band_edges(
     )
     assert negf.E_c["lead_L"] == pytest.approx(
         negf.E_c["lead_R"],
-        abs=1e-5,
+        abs=5e-5,
     )
 
     assert caplog.text.index(

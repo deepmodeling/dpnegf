@@ -1,5 +1,5 @@
 """
-Regression tests for DPNEGF five-point-v3.
+Regression tests for DPNEGF five-point effective-mass refinements.
 
 Baseline commit:
     a419e57847d5ee48d0003c619f2433df4e45cb97
@@ -9,6 +9,10 @@ Covered issues:
     FP-05
     FP-06
     FP-07
+    FP-09
+    FP-10
+    FP-11
+    FP-12
 
 Reuse the existing handoff test harness.
 
@@ -17,7 +21,7 @@ No DeePTB model inference is required.
 
 from functools import wraps
 import json
-from math import cos, pi
+from math import cos, hypot, pi, sin, sqrt
 
 import numpy as np
 import pytest
@@ -651,3 +655,156 @@ def test_cnt_convergence_and_diagnostic_evidence(configuration):
         assert hole["asymptotic_regime_verified"]
         assert not hole["noise_dominated"]
         assert hole["convergence_evidence"] == "resolved_curvature_trend"
+
+
+@pytest.mark.parametrize(
+    "case,err",
+    [
+        ("noise", 1e-8),
+        ("noise", 5e-9),
+        ("noise", 0.0),
+        ("order", 1e-8),
+        ("order", 0.0),
+    ],
+)
+@pytest.mark.parametrize("carrier", ["electron", "hole"])
+def test_coupled_edge(case, err, carrier):
+    def bands(x):
+        t = (1.0-cos(2.0*pi*x))/(2.0*pi)**2
+        if case == "noise":
+            d = 4e-7
+            g = d+40.0*t
+            a = 1.0+4.0*t+g/2.0
+            r = hypot(
+                g/2.0,
+                sqrt(d)*sin(2.0*pi*x)/(2.0*pi),
+            )
+            lo = a-r
+            hi = a+r
+        else:
+            a = 1.0+0.004*(1.0-cos(16.0*pi*x))**3
+            lo, hi = a+np.linalg.eigvalsh([
+                [80.0*t, 5e-8],
+                [5e-8, 40.0*t+1e-6],
+            ])
+        return [-hi, -lo, lo, hi]
+
+    if case == "noise":
+        reference = C/2.0
+    else:
+        reference = C/(60.0+20.0/sqrt(1.01))
+    result = compute(bands, err=err, options=STRICT)
+    mass_result = result[carrier]
+
+    if mass_result["converged"]:
+        mass = mass_result["mass_over_m0"]
+        assert mass is not None
+        budget = STRICT["absolute_tol"]+STRICT["relative_tol"]*mass
+        error = abs(mass-reference)
+        assert error <= budget, {
+            "case": case,
+            "carrier": carrier,
+            "energy_allowance": err,
+            "estimated_mass": mass,
+            "reference_mass": reference,
+            "absolute_error": error,
+            "budget": budget,
+            "history": [
+                {
+                    "step": fit["step_fractional"],
+                    "curvature": fit["curvature_eV_A2"],
+                    "risk": fit.get("multiband_risk"),
+                    "resolved": fit.get("risk_resolved"),
+                    "noise": fit.get("noise_dominated"),
+                    "order": fit.get("observed_convergence_order"),
+                    "evidence": fit.get("convergence_evidence"),
+                }
+                for fit in mass_result["history"]
+            ],
+        }
+    else:
+        assert mass_result["mass_over_m0"] is None
+        assert mass_result["status"] in {
+            "unresolved_near_degenerate_curvature",
+            "spectral_resolution_limited",
+        }
+
+
+@pytest.mark.parametrize(
+    "initial_half_width",
+    [None, 0.03125, 0.0625, 0.1, 0.125, 0.15, 0.2, 0.25],
+)
+def test_three_band_initial_width_independence(initial_half_width):
+    A = 1e-6*np.array([
+        [0.0, 0.05, 0.0],
+        [0.05, 1.0, 0.05],
+        [0.0, 0.05, 1.35],
+    ])
+    D = np.diag([80.0, 40.0, 40.0])
+
+    def bands(x):
+        t = (1.0-cos(2.0*pi*x))/(2.0*pi)**2
+        a, b, _ = np.linalg.eigvalsh(A+t*D)
+        return [-1.0-2.0*t, -2.0*t, 1.0+a, 1.0+b]
+
+    _, vectors = np.linalg.eigh(A)
+    exact_curvature = float(vectors[:, 0] @ D @ vectors[:, 0])
+    reference = C/exact_curvature
+    result = compute(
+        bands,
+        nk=17,
+        norb=5,
+        err=1e-8,
+        options=dict(STRICT, initial_half_width=initial_half_width),
+    )
+    electron = result["electron"]
+
+    if electron["converged"]:
+        mass = electron["mass_over_m0"]
+        error = abs(mass-reference)
+        budget = STRICT["absolute_tol"]+STRICT["relative_tol"]*mass
+        assert error <= budget
+    else:
+        assert electron["mass_over_m0"] is None
+        assert electron["status"] in {
+            "unresolved_near_degenerate_curvature",
+            "spectral_resolution_limited",
+        }
+    assert result["hole"]["converged"]
+
+
+def test_multiband_diagnostic_identifies_triggering_neighbor():
+    A = 1e-6*np.array([
+        [0.0, 0.05, 0.0],
+        [0.05, 1.0, 0.05],
+        [0.0, 0.05, 2.0],
+    ])
+    D = np.diag([80.0, 40.0, 40.0])
+
+    def bands(x):
+        t = (1.0-cos(2.0*pi*x))/(2.0*pi)**2
+        a, b, _ = np.linalg.eigvalsh(A+t*D)
+        return [-1.0-2.0*t, -2.0*t, 1.0+a, 1.0+b]
+
+    electron = compute(
+        bands,
+        nk=17,
+        norb=5,
+        err=1e-8,
+        options=STRICT,
+    )["electron"]
+
+    assert electron["algorithm_version"] == "five-point-v5"
+    assert electron["multiband_risk"]
+    assert electron["multiband_neighbor_band_index"] == 4
+    assert electron["multiband_center_separation_eV"] < 1e-4
+    assert electron["dispersion_separation_ratio"] > 1.0
+    assert electron["risk_resolution_reason"]
+    final = electron["history"][-1]
+    diagnostic = next(
+        item for item in final["multiband_diagnostics"]
+        if item["neighbor_band_index"] == 4
+    )
+    assert electron["dispersion_separation_ratio"] == pytest.approx(
+        diagnostic["dispersion_separation_ratio"]
+    )
