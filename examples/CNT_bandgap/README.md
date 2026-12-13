@@ -152,9 +152,11 @@ result = calculator.compute()
 Five-point outputs additionally record `seed_k_fractional`, the corrected
 `k_fractional`, `step_fractional`, `step_inv_angstrom`, `gradient_eV_A`,
 `position_error_fractional`, `min_band_separation_eV`, and
-`mass_interval_over_m0`. The frozen `gap.json` is not modified. Spectra migrated
-through the approximate H/S content check are isolated from this strategy;
-local points are re-evaluated using a content-addressed spectrum key.
+`mass_interval_over_m0`. The frozen `gap.json` is not modified. Per-k spectra
+are reused only when the exact H/S content and orbital partition identities
+match. A provenance change with identical matrix content permits explicit
+migration; different matrices remain isolated even when their difference is
+below `5e-5`.
 
 ## Requirements
 
@@ -202,11 +204,20 @@ This configuration explicitly selects `"shift_hint_policy": "gap_window"` and
 `gap.json` and `effective_mass/effective_mass.json` report separate real-call
 statistics for the bandgap and effective-mass stages.
 
-For a controlled comparison, `benchmarks/benchmark_cnt_bandgap.py` provides the
-A/B/C/D/E matrix from `ai_docs/five_point_opt.md`: SuperLU/midgap/direct (A),
-ZHETRF/midgap/direct (B), ZHETRF/gap-window/direct (C),
-ZHETRF/midgap/grouped (D), and ZHETRF/gap-window/grouped (E). It uses a frozen
-H/S file, an empty per-run spectrum cache, one BLAS thread, and a fresh process:
+For a controlled comparison, `benchmarks/benchmark_cnt_bandgap.py` provides
+this fixed five-point matrix:
+
+| Variant | Inertia backend | Shift hint | Bloch assembly |
+|---|---|---|---|
+| A | SuperLU | midgap | direct |
+| B | ZHETRF | midgap | direct |
+| C | ZHETRF | gap_window | direct |
+| D | ZHETRF | midgap | grouped |
+| E | ZHETRF | gap_window | grouped |
+
+All variants use the same structure, frozen H/S, k grids, tolerances, and
+effective-mass settings. Each run starts with an empty per-k spectrum cache,
+one BLAS thread, and a fresh process:
 
 ```bash
 python benchmarks/benchmark_cnt_bandgap.py \
@@ -214,8 +225,9 @@ python benchmarks/benchmark_cnt_bandgap.py \
   --hs-cache /path/to/current/hs_blocks.npz
 ```
 
-The full mode also exports a bandgap-only snapshot. Reuse it with an empty mass
-output directory to measure the effective-mass stage independently:
+The full mode exports a bandgap-only snapshot immediately after the gap outputs
+are saved. Mass mode copies that snapshot to a separate working directory and
+rewrites its cache paths before restoration, so the snapshot is never modified:
 
 ```bash
 python benchmarks/benchmark_cnt_bandgap.py \
@@ -236,9 +248,12 @@ per-k spectra) and
 skip both the model build and already solved k points. If provenance changes
 (for example after a package-version change), the calculator performs one
 current inference and compares every real-space H/S block with an absolute
-tolerance of `5e-5`. A maximum H/S absolute difference below this threshold
-permits legacy spectra to be reused and migrated to the current cache identity;
-a difference at or above the threshold disables legacy-spectrum reuse.
+tolerance of `5e-5` as a source-consistency diagnostic. This tolerance does not
+authorize spectrum reuse. Legacy spectra migrate only when the actual H/S
+arrays and `atom_norbs` partition are exactly identical; H or S changes always
+invalidate them. Spectrum cache v3, spectrum-source v2, and mass-state v2 are
+not restored by the stabilized version. Keep trusted H/S files, but rerun both
+bandgap and effective mass once in a new output directory when upgrading.
 
 The log reports the resolved spectrum solver and orbital count, then tracks
 the adaptive k search level by level — grid size, gap, band-edge and gap
@@ -265,25 +280,47 @@ construction) and reuses both the 17 global-grid spectra and matching local
 spectra. A legacy gap-only cache still needs the additional local solves.
 Outputs are written under `output_api/results`.
 
-## Expected results
+## Expected effective-mass results
 
-For the (7,0) CNT the calculator reports a direct gap at Γ:
+For the supplied (7,0) CNT example, using the frozen Hamiltonian and overlap
+matrices and the optimized five-point configuration, a representative
+calculation gives approximately:
 
-- `gap_status = positive_gap`, `signed_gap_eV ≈ 0.5981` (VBM ≈ 0.7209 eV,
-  CBM ≈ 1.3191 eV, both at `k = [0, 0, 0]`);
-- `converged = true` at the 17-point grid: VBM/CBM are unchanged between the
-  9- and 17-point grids (flat band edges at Γ), and `min_nk = 17` is the
-  first grid allowed to accept the criterion, recorded in `k_convergence`;
-- the shipped `five_point` inputs give a converged electron mass of approximately
-  `0.18106 m0`; the hole edge at Γ is classified as `degenerate_edge`, with
-  `mass_over_m0 = null` and overall effective-mass status `partially_converged`;
-- the independently resumed adaptive legacy-cache example with
-  `max_refinements = 2` gives electron and hole masses of approximately
-  `0.18115 m0` and `0.12276 m0` along z at Γ; both pass density and
-  fitting-window checks at a final fractional half-width of `0.03125`;
-- solver entries per k point are `shift-invert`, with the inertia-probe count
-  in `k_spectra` showing the warm start (the first k point needs a coarse
-  shift location, later k points only need the window-verification probes).
+| Quantity | Reference value |
+|---|---:|
+| Band gap | 0.59812831 eV |
+| VBM | 0.72094640 eV |
+| CBM | 1.31907471 eV |
+| Electron effective mass | 0.18106 m0 |
+| Hole effective mass | 0.12774 m0 |
+
+Both band edges are located at Gamma. The gap is converged on the 17-point
+grid, with unchanged VBM/CBM between the 9- and 17-point grids.
+
+The two highest valence bands are nearly degenerate. Their separation at Gamma
+is approximately `2.44e-7 eV` for this reference Hamiltonian. The five-point
+implementation classifies the central band edge as degenerate when the
+adjacent-band separation is less than or equal to the larger of `1e-7 eV` and
+ten times the sum of the two numerical eigenvalue allowances.
+
+Depending on the numerical spectrum, solver allowances, and exact Hamiltonian,
+the hole calculation can return `degenerate_edge` or another unresolved status.
+In that case the reported hole mass is `null`. The independently resumed
+adaptive legacy-cache example with `max_refinements = 2` gives electron and
+hole masses of approximately `0.18115 m0` and `0.12276 m0`.
+
+The reported reference masses are directional curvatures of the selected
+ordered bands along the periodic direction. The numerical convergence status
+does not certify a unique multiband effective mass in a nearly degenerate
+subspace. Extreme near-degeneracy, strong multiband coupling, and very narrow
+avoided crossings can still produce incorrect convergence. Inspect the
+`near-degeneracy`, `noise_dominated`, and `asymptotic_regime_verified`
+diagnostics; five-point mass intervals are numerical diagnostics rather than
+strict mathematical error bounds.
+
+Solver entries per k point are `shift-invert`, with inertia-probe counts showing
+the warm start. The first k point needs a coarse shift location; later points
+normally need only the window-verification probes.
 
 Outputs (under `OUTPUT/results/`): `gap.json` (headline values and
 diagnostics), `bandgap_state.json` (recovery manifest), `bands.npz` /
