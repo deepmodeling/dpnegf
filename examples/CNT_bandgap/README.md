@@ -90,6 +90,54 @@ input files except for the documented `backend` switch.
 }
 ```
 
+### ZHETRF backend and resource options
+
+Select ZHETRF with `"backend": "zhetrf"`. It performs dense complex Hermitian
+Bunch–Kaufman factorization for inertia counting when `method` is `inertia` or
+`shift-invert`, or when `method="auto"` resolves to inertia; shift-invert still
+obtains the requested eigenpairs separately.
+With `method="dense"`, no inertia backend is used. The resource-related solver
+configuration used by `input_five_point_optimized.json` is:
+
+```json
+"solver_options": {
+  "method": "shift-invert",
+  "backend": "zhetrf",
+  "zhetrf_max_n": 4096,
+  "zhetrf_max_workspace_mib": 1024,
+  "shift_hint_policy": "gap_window",
+  "bloch_assembly": "grouped"
+}
+```
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `backend` | `"superlu"` | Inertia-counting backend: checked sparse SuperLU or LAPACK ZHETRF. |
+| `zhetrf_max_n` | `3000` | Largest matrix dimension allowed to enter the ZHETRF backend. This is an orbital-dimension limit, independent of `dense_limit`. |
+| `zhetrf_max_workspace_mib` | `512` | Estimated ZHETRF temporary-memory budget in MiB. The estimate uses the LAPACK workspace query and includes the dense matrix and work arrays; it is checked before dense allocation. It is not a fixed allocation or a limit on total process RSS. |
+| `shift_hint_policy` | `"midgap"` | Shift-invert warm-start policy: `midgap` or `gap_window`. This policy is available with either inertia backend. |
+| `bloch_assembly` | `"direct"` | Bloch H/S assembly strategy: `direct` or `grouped`. This is also independent of the inertia backend. |
+
+Both `zhetrf_*` values must be positive integers; zero, negative values,
+booleans, fractional numbers, and numeric strings are rejected. Raising
+`zhetrf_max_n` only lifts the dimension gate: the estimated workspace must also
+fit `zhetrf_max_workspace_mib`. Increasing the workspace budget permits larger
+estimates; it does not reserve that amount of memory. ZHETRF storage grows
+quadratically with matrix dimension.
+
+If the dimension or workspace check fails, or the required LAPACK wrappers are
+unavailable, backend planning selects checked SuperLU and logs the reason. A
+runtime memory or backend failure disables ZHETRF for the remainder of that
+calculation. Check `requested_inertia_backend`, `selected_inertia_backend`,
+`actual_inertia_backend`, `zhetrf_calls`, `superlu_calls`,
+`inertia_fallback_reason`, and `runtime_fallbacks` in the solver statistics to
+confirm what actually ran. Runtime degradation also sets
+`runtime_degraded=true` and `spectrum_reusable=false`.
+
+For this 2184-orbital CNT, the default 3000-dimensional and 512-MiB limits are
+sufficient. The optimized input uses 4096 and 1024 as an explicit larger-system
+configuration; those values are not required to run this example.
+
 The library default is `sampling_strategy="adaptive"`: band-edge refinement
 first validates a quadratic-model vertex with a real spectrum, and the
 effective-mass stage reuses global, refinement, and identity-validated

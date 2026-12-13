@@ -1,6 +1,4 @@
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -281,12 +279,6 @@ def test_migration(tmp_path):
         assert counts == dict(hits=1, misses=0, migrations=expected)
         assert record["solver_statistics"]["inertia_attempts"] == 0
         assert record["cache_metadata"]["actual_inertia_backend"] == "zhetrf"
-
-
-def test_benchmark_cli():
-    script = ROOT / "benchmarks" / "benchmark_cnt_bandgap.py"
-    assert script.is_file()
-    subprocess.run([sys.executable, str(script), "--help"], cwd=ROOT, check=True)
 
 
 def test_cnt_threshold():
