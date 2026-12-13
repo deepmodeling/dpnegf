@@ -171,8 +171,8 @@ class BandGapCalculator:
         self.cache_options.setdefault("use_saved", True)
         self.cache_options.setdefault("save", True)
         self.cache_options.setdefault("path", None)
-        if self.solver_options["backend"] != "superlu":
-            raise ValueError("Only solver_options.backend='superlu' is supported.")
+        if self.solver_options["backend"] not in ("superlu", "zhetrf"):
+            raise ValueError("Unsupported inertia backend.")
 
     def _read_structure(self):
         from ase import Atoms

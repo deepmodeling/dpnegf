@@ -10,6 +10,13 @@ import numpy as np
 from scipy import linalg, sparse
 from scipy.sparse.linalg import ArpackNoConvergence, eigsh, splu
 
+from dpnegf.band.inertia_zhetrf import (
+    BackendContractError,
+    BackendUnavailable,
+    UnreliableInertia,
+    _zhetrf_negative_count,
+)
+
 log = logging.getLogger(__name__)
 
 
@@ -137,7 +144,33 @@ def _inertia_count_below(hamiltonian, overlap, energy: float) -> int:
     return _checked_superlu_negative_count(shifted)
 
 
-def _bisect_rank_intervals(hamiltonian, overlap, ranks, energy_bounds, edge_tol):
+def _inertia_ops(solver_options):
+    """Resolve negative-inertia and energy-counting operators."""
+    backend = solver_options.get("backend", "superlu")
+    if backend == "superlu":
+        return _checked_superlu_negative_count, _inertia_count_below
+    if backend != "zhetrf":
+        raise ValueError(f"Unsupported inertia backend: {backend}")
+
+    def negative_count(matrix):
+        try:
+            return _zhetrf_negative_count(matrix)
+        except (BackendUnavailable, MemoryError) as exc:
+            log.warning(
+                "ZHETRF unavailable for this matrix. Falling back to checked "
+                "SuperLU. Reason: %s",
+                exc,
+            )
+        return _checked_superlu_negative_count(matrix)
+
+    def count_below(hamiltonian, overlap, energy):
+        shifted = hamiltonian - float(energy) * overlap
+        return negative_count(shifted)
+
+    return negative_count, count_below
+
+
+def _bisect_rank_intervals(hamiltonian, overlap, ranks, energy_bounds, edge_tol, *, count_below=None):
     """Locate several one-based eigenvalue ranks with shared inertia probes.
 
     Args:
@@ -146,6 +179,8 @@ def _bisect_rank_intervals(hamiltonian, overlap, ranks, energy_bounds, edge_tol)
         ranks (list[int]): Requested one-based band indices.
         energy_bounds (list[float]): Initial lower and upper energies in eV.
         edge_tol (float): Maximum bisection interval width in eV.
+        count_below (callable, optional): Backend-specific generalized
+            eigenvalue counter.
 
     Returns:
         tuple: Per-rank ``(eigenvalue, half_width)`` intervals in eV and the
@@ -155,12 +190,14 @@ def _bisect_rank_intervals(hamiltonian, overlap, ranks, energy_bounds, edge_tol)
     n = hamiltonian.shape[0]
     if not ranks or ranks[0] < 1 or ranks[-1] > n:
         raise ValueError("Requested band rank is outside the model spectrum.")
+    if count_below is None:
+        count_below = _inertia_count_below
     counts = {}
 
     def count(energy):
         key = float(energy)
         if key not in counts:
-            counts[key] = _inertia_count_below(hamiltonian, overlap, key)
+            counts[key] = count_below(hamiltonian, overlap, key)
         return counts[key]
 
     lo, hi = map(float, energy_bounds)
@@ -262,15 +299,20 @@ def _solve_inertia(hamiltonian, overlap, ranks, solver_options):
     Raises:
         ValueError: If overlap positive definiteness cannot be verified.
     """
+    negative_count, count_below = _inertia_ops(solver_options)
+    backend = solver_options.get("backend", "superlu")
     try:
-        negative = _checked_superlu_negative_count(overlap)
-    except Exception as exc:
-        raise ValueError(f"Could not verify overlap positive definiteness with SuperLU: {exc}") from exc
+        negative = negative_count(overlap)
+    except (UnreliableInertia, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            f"Could not verify overlap positive definiteness with {backend}: {exc}"
+        ) from exc
     if negative:
         raise ValueError(f"Overlap matrix is not positive definite ({negative} negative modes).")
     intervals, probes = _bisect_rank_intervals(
         hamiltonian, overlap, ranks,
         solver_options["energy_bounds"], solver_options["edge_tol"],
+        count_below=count_below,
     )
     return intervals, max((item[1] for item in intervals.values()), default=0.0), probes
 
@@ -303,12 +345,16 @@ def _solve_shift_invert(hamiltonian, overlap, ranks, solver_options, shift_hint=
         values, allowance = _solve_dense(hamiltonian, overlap, ranks)
         return values, allowance, 0, "dense-fallback"
 
+    negative_count, count_below = _inertia_ops(solver_options)
+    backend = solver_options.get("backend", "superlu")
     probes = 0
     try:
-        negative = _checked_superlu_negative_count(overlap)
+        negative = negative_count(overlap)
         probes += 1
-    except Exception as exc:
-        raise ValueError(f"Could not verify overlap positive definiteness with SuperLU: {exc}") from exc
+    except (UnreliableInertia, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            f"Could not verify overlap positive definiteness with {backend}: {exc}"
+        ) from exc
     if negative:
         raise ValueError(f"Overlap matrix is not positive definite ({negative} negative modes).")
 
@@ -323,6 +369,7 @@ def _solve_shift_invert(hamiltonian, overlap, ranks, solver_options, shift_hint=
         try:
             reference, used = _bisect_rank_intervals(
                 hamiltonian, overlap, middle, solver_options["energy_bounds"], 0.05,
+                count_below=count_below,
             )
             probes += used
             base_shift = 0.5 * sum(reference[rank][0] for rank in middle)
@@ -397,8 +444,8 @@ def _solve_shift_invert(hamiltonian, overlap, ranks, solver_options, shift_hint=
             action = "fail"
             for _ in range(12):
                 try:
-                    low_count = _inertia_count_below(hamiltonian, overlap, float(ritz[0] - margin))
-                    high_count = _inertia_count_below(hamiltonian, overlap, float(ritz[-1] + margin))
+                    low_count = count_below(hamiltonian, overlap, float(ritz[0] - margin))
+                    high_count = count_below(hamiltonian, overlap, float(ritz[-1] + margin))
                     probes += 2
                 except (RuntimeError, ValueError) as exc:
                     last_error = exc
@@ -476,6 +523,7 @@ def _solve_shift_invert(hamiltonian, overlap, ranks, solver_options, shift_hint=
     )
     intervals, extra = _bisect_rank_intervals(
         hamiltonian, overlap, ranks, solver_options["energy_bounds"], solver_options["edge_tol"],
+        count_below=count_below,
     )
     probes += extra
     allowance = max((item[1] for item in intervals.values()), default=0.0)

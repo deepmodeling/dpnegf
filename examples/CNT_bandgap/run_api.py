@@ -1,7 +1,7 @@
 """Python-API tour of the band-gap calculator on a (7,0) carbon nanotube.
 
-Runs the same task as ``input.json`` but through the library interface.  When
-the CLI example has been run first, the H/S block cache and matching per-k
+Runs the same task as ``input_superlu.json`` but through the library interface.
+When the CLI example has been run first, the H/S block cache and matching per-k
 spectra are reused: no model build and no re-solve happens for cached points.
 """
 

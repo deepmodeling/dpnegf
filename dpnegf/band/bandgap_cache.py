@@ -479,6 +479,8 @@ class BandGapEvaluationSession:
             "edge_tol": 1e-5, "energy_bounds": [-10.0, 10.0], "energy_shift": None,
         }.items():
             self.solver_options.setdefault(key, value)
+        if self.solver_options["backend"] not in ("superlu", "zhetrf"):
+            raise ValueError("Unsupported inertia backend.")
         self.cache_options = dict(task_options.get("cache_options") or {})
         self.cache_options.setdefault("use_saved", True)
         self.cache_options.setdefault("save", True)

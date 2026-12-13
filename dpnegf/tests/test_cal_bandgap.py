@@ -106,6 +106,50 @@ def test_bandgap_schema_defaults_and_rejects_invalid_periodicity():
         })
 
 
+def test_zhetrf_backend_schema_and_python_api():
+    default = normalize_run({
+        "structure": "structure.xyz",
+        "task_options": {"task": "cal_bandgap"},
+    })
+    assert default["task_options"]["solver_options"]["backend"] == "superlu"
+
+    for method in ("auto", "dense", "inertia", "shift-invert"):
+        normalized = normalize_run({
+            "structure": "structure.xyz",
+            "task_options": {
+                "task": "cal_bandgap",
+                "solver_options": {"method": method, "backend": "zhetrf"},
+            },
+        })
+        assert normalized["task_options"]["solver_options"]["backend"] == "zhetrf"
+
+    calculator = BandGapCalculator(
+        structure="unused.xyz",
+        checkpoint=str(HBN_CHECKPOINT),
+        task_options={"solver_options": {"method": "inertia", "backend": "zhetrf"}},
+    )
+    assert calculator.solver_options["backend"] == "zhetrf"
+
+    with pytest.raises(ValueError, match="superlu.*zhetrf"):
+        normalize_run({
+            "structure": "structure.xyz",
+            "task_options": {
+                "task": "cal_bandgap",
+                "solver_options": {"backend": "unknown"},
+            },
+        })
+
+
+def test_cnt_example_solver_inputs_differ_only_in_backend():
+    example = ROOT / "examples/CNT_bandgap"
+    superlu = json.loads((example / "input_superlu.json").read_text())
+    zhetrf = json.loads((example / "input_zhetrf.json").read_text())
+    assert superlu["task_options"]["solver_options"]["backend"] == "superlu"
+    assert zhetrf["task_options"]["solver_options"]["backend"] == "zhetrf"
+    superlu["task_options"]["solver_options"]["backend"] = "zhetrf"
+    assert superlu == zhetrf
+
+
 def test_structure_options_pbc_selects_the_periodic_axis():
     pytest.importorskip("ase")
     from ase import Atoms
@@ -455,7 +499,7 @@ def test_bandgap_cli_task_writes_reviewable_outputs(tmp_path):
             "task": "cal_bandgap",
             "structure_options": {"mode": "finite"},
             "occupation_options": {"nel_atom": {"B": 3, "N": 5}},
-            "solver_options": {"method": "dense"},
+            "solver_options": {"method": "dense", "backend": "zhetrf"},
             "output_options": {"plot": True},
         }
     }))

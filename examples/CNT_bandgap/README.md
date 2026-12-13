@@ -14,9 +14,11 @@ real-space H/S blocks through the two-level cache.
 | :--- | :--- |
 | `cnt7_0_len6.xyz` | (7,0) CNT, 6 translational periods (168 atoms), seamless z cell 25.56 Å, `pbc="F F T"` |
 | `nnenv.cnt.pth` | DeePTB e3 checkpoint for carbon (~21 MB) used for the H/S inference |
-| `input.json` | CLI configuration for `dpnegf run` (shift-invert, default nested k grids 9 → 17 → 33 → 65) |
+| `input_superlu.json` | CLI configuration using checked SuperLU inertia counting |
+| `input_zhetrf.json` | The same configuration using LAPACK ZHETRF Hermitian inertia counting |
 | `run_api.py` | the same calculation through the `BandGapCalculator` Python API |
-| `output_cli/` | CLI outputs (created by the run) |
+| `output_cli/` | SuperLU CLI outputs (created by the run) |
+| `output_zhetrf/` | ZHETRF CLI outputs (created by the run) |
 | `output_api/` | API outputs (created by `run_api.py`) |
 
 ## Supported systems
@@ -30,11 +32,12 @@ are  not supported yet. Inference runs on CPU in **float32 only**: DeePTB
 checkpoints are trained in float32, so requesting float64 (or loading a
 float64 checkpoint) raises an explicit error.
 
-## input.json core options
+## Solver input core options
 
 Note: `dpnegf run` parses strict JSON (`json.load`), so the shipped
-`input.json` **cannot** contain comments. The annotated snippets below are
-for explanation only; field values match `input.json`.
+`input_superlu.json` and `input_zhetrf.json` **cannot** contain comments. The
+annotated snippets below are for explanation only; field values match the two
+input files except for the documented `backend` switch.
 
 ```jsonc
 "structure_options": {
@@ -50,7 +53,8 @@ for explanation only; field values match `input.json`.
 },
 "solver_options": {
   "method": "shift-invert",  // spectrum solver: auto / dense / inertia / shift-invert
-  "backend": "superlu",      // sparse factorization backend (only superlu is supported)
+  "backend": "superlu",      // checked SuperLU here; input_zhetrf.json selects "zhetrf" for
+                             // dense complex Hermitian Bunch-Kaufman inertia counting
   "dense_limit": 1000,       // with method=auto, dimensions <= this use dense, larger use inertia
   "edge_tol": 1e-05,         // energy interval width of the inertia bisection (eV)
   "energy_bounds": [-10.0, 10.0],  // initial energy interval for inertia counts (eV); expands when needed
@@ -158,19 +162,35 @@ The DeePTB e3 checkpoint for carbon is shipped with this example as
 
 ## Run with the CLI
 
+Run the checked SuperLU backend:
+
 ```bash
-dpnegf run input.json \
+dpnegf run input_superlu.json \
   -i nnenv.cnt.pth \
   -stu cnt7_0_len6.xyz \
   -o output_cli
 ```
+
+Run the same calculation with LAPACK ZHETRF inertia counting:
+
+```bash
+dpnegf run input_zhetrf.json \
+  -i nnenv.cnt.pth \
+  -stu cnt7_0_len6.xyz \
+  -o output_zhetrf
+```
+
+The two input files differ only in `solver_options.backend`; their physical
+parameters, k-grid search, energy tolerances and effective-mass settings are
+identical.
 
 The first run performs the e3 inference and solves the nested k grids; on this
 structure each sparse solve takes tens of seconds on CPU, so expect a few
 minutes for the bandgap (about 6 minutes for inference plus the 9-point and
 17-point grids). Effective-mass refinement adds real local solves around the
 converged VBM and CBM and therefore increases the runtime. Reruns hit the
-two-level cache (`output_cli/results/hs_blocks.npz` plus per-k spectra) and
+two-level cache in the selected output directory (`results/hs_blocks.npz` plus
+per-k spectra) and
 skip both the model build and already solved k points. If provenance changes
 (for example after a package-version change), the calculator performs one
 current inference and compares every real-space H/S block with an absolute

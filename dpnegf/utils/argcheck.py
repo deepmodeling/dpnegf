@@ -828,8 +828,8 @@ def validate_cal_bandgap_options(data):
 
     if solver["method"] not in ("auto", "dense", "inertia", "shift-invert"):
         raise ValueError("solver_options.method must be auto, dense, inertia, or shift-invert.")
-    if solver["backend"] != "superlu":
-        raise ValueError("Only solver_options.backend='superlu' is currently supported.")
+    if solver["backend"] not in ("superlu", "zhetrf"):
+        raise ValueError("solver_options.backend must be 'superlu' or 'zhetrf'.")
     if solver["dense_limit"] < 1:
         raise ValueError("solver_options.dense_limit must be positive.")
     edge_tol = solver["edge_tol"]
@@ -1003,7 +1003,9 @@ def cal_bandgap():
             Argument("method", str, optional=True, default="auto",
                      doc="Spectrum solver: auto, dense, inertia, or shift-invert."),
             Argument("backend", str, optional=True, default="superlu",
-                     doc="Sparse factorization backend. SuperLU is the built-in backend."),
+                     doc=("Inertia-counting backend. Supported values are 'superlu' and 'zhetrf'. "
+                          "'zhetrf' uses dense complex Hermitian Bunch-Kaufman factorization "
+                          "subject to memory and dimension limits.")),
             Argument("dense_limit", int, optional=True, default=1000,
                      doc="Largest orbital dimension automatically sent to the dense solver."),
             Argument("edge_tol", [float, int], optional=True, default=1e-5,
