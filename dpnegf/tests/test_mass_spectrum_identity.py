@@ -167,6 +167,27 @@ def test_changed_hs_content_invalidates_mass_with_same_band_edges(tmp_path):
     assert resumed.spectrum_source != old_source
     assert resumed._options_identity != first._options_identity
 
+    clean_root = tmp_path / "clean"
+    clean_root.mkdir()
+    clean_path, clean_gap = _production_case(clean_root)
+    BandGapCalculator._write_cached_blocks(
+        clean_path / "hs_blocks.npz", "toy", h, {"0_0_0_0_0": np.eye(4)}, [4], {},
+    )
+    write_bandgap_state(
+        clean_path, clean_gap,
+        {"solver_options": {
+            "method": "inertia", "backend": "superlu", "edge_tol": 1e-5,
+            "energy_bounds": [-5.0, 5.0],
+        }},
+    )
+    reference = _production_calculator(clean_path).compute()
+    for carrier in ("electron", "hole"):
+        np.testing.assert_allclose(
+            result[carrier]["mass_over_m0"],
+            reference[carrier]["mass_over_m0"],
+            rtol=1e-10, atol=1e-12,
+        )
+
 
 def test_mismatched_bands_pool_is_ignored(tmp_path):
     path, gap = _production_case(tmp_path)

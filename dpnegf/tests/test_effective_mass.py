@@ -193,7 +193,7 @@ def test_adaptive_flat_bands_fall_back_to_nested_diagnosis(tmp_path):
         _result(),
         _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
         options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
-        results_path=tmp_path,
+        results_path=tmp_path, spectrum_source="analytic-flat-v1",
     ).compute()
 
     assert result["electron"]["status"] == "unresolved_curvature"
@@ -207,7 +207,7 @@ def test_adaptive_flat_bands_fall_back_to_nested_diagnosis(tmp_path):
         _result(),
         _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
         options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
-        results_path=tmp_path,
+        results_path=tmp_path, spectrum_source="analytic-flat-v1",
     )
     with patch.object(resumed, "_compute_edge_adaptive", side_effect=AssertionError("must stay nested")):
         repeated = resumed.compute()
@@ -289,7 +289,7 @@ def test_effective_mass_state_resumes_at_next_committed_density_level(tmp_path):
         EffectiveMassCalculator(
             _result(), interrupted,
             options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
-            results_path=tmp_path,
+            results_path=tmp_path, spectrum_source="analytic-quadratic-v1",
         ).compute()
     state = json.loads((tmp_path / "state.json").read_text())
     assert state["edges"]["electron"]["checkpoint"]["next_density_level"] == 1
@@ -298,7 +298,7 @@ def test_effective_mass_state_resumes_at_next_committed_density_level(tmp_path):
     result = EffectiveMassCalculator(
         _result(), evaluate,
         options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
-        results_path=tmp_path,
+        results_path=tmp_path, spectrum_source="analytic-quadratic-v1",
     ).compute()
     assert result["converged"] is True
     assert [item["density_level"] for item in result["electron"]["history"][:3]] == [0, 1, 2]
@@ -311,14 +311,10 @@ def test_converged_edge_is_not_recomputed_when_other_edge_resumes(tmp_path):
     first = EffectiveMassCalculator(
         _result(), _quadratic_evaluator(),
         options={"initial_half_width": 0.05, "sampling_strategy": "nested"}, results_path=tmp_path,
+        spectrum_source="analytic-quadratic-v1",
     ).compute()
     assert first["converged"] is True
     state = json.loads((tmp_path / "state.json").read_text())
-    legacy_options = {key: value for key, value in state["options"].items() if key != "sampling_strategy"}
-    state["options_identity"] = _json_fingerprint({
-        "algorithm_version": _ALGORITHM_VERSION,
-        "options": legacy_options,
-    })
     del state["edges"]["hole"]
     (tmp_path / "state.json").write_text(json.dumps(state))
 
@@ -331,6 +327,7 @@ def test_converged_edge_is_not_recomputed_when_other_edge_resumes(tmp_path):
     second = EffectiveMassCalculator(
         _result(), recording,
         options={"initial_half_width": 0.05, "sampling_strategy": "nested"}, results_path=tmp_path,
+        spectrum_source="analytic-quadratic-v1",
     ).compute()
     assert second["converged"] is True
     assert coordinates
@@ -357,11 +354,17 @@ def test_adaptive_bands_pool_requires_result_identity(tmp_path):
         )
 
     write(bandgap_result_identity(result))
-    calculator = EffectiveMassCalculator(result, inspection=inspection)
+    calculator = EffectiveMassCalculator(
+        result, evaluate=_quadratic_evaluator(), inspection=inspection,
+        spectrum_source="analytic-seed-test",
+    )
     assert len(calculator._seeded_spectrum_records()) == 1
 
     write("stale-result")
-    calculator = EffectiveMassCalculator(result, inspection=inspection)
+    calculator = EffectiveMassCalculator(
+        result, evaluate=_quadratic_evaluator(), inspection=inspection,
+        spectrum_source="analytic-seed-test",
+    )
     assert calculator._seeded_spectrum_records() == []
 
 
@@ -496,11 +499,13 @@ def test_restored_session_migrates_legacy_spectrum_identity(tmp_path):
     kpoint = np.asarray([0.0, 0.0, 0.1])
     old_identity = _spectrum_identity(
         kpoint, [1, 2], 1, legacy_key, session.solver_options,
+        matrix_identity=session.matrix_identity,
     )
     old_path = session.spectrum_cache_dir / f"{old_identity}.npz"
     old_spectrum = {1: (-0.5, 0.0), 2: (0.5, 0.0)}
     _save_cached_spectrum(
         old_path, old_identity, old_spectrum, [1, 2], 0.0, "dense", 0,
+        matrix_identity=session.matrix_identity,
     )
 
     item = session.evaluate(0.1)

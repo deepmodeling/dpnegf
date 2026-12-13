@@ -531,10 +531,14 @@ def test_isolated_five_point_cache_skips_legacy_and_migrated_spectra(tmp_path):
     kpoint = np.asarray([0.0, 0.0, 0.1])
     bogus = {1: (-9.0, 0.0), 2: (9.0, 0.0)}
     for hs_key in (current_key, legacy_key):
-        identity = _spectrum_identity(kpoint, [1, 2], 1, hs_key, session.solver_options)
+        identity = _spectrum_identity(
+            kpoint, [1, 2], 1, hs_key, session.solver_options,
+            matrix_identity=session.matrix_identity,
+        )
         _save_cached_spectrum(
             session.spectrum_cache_dir / f"{identity}.npz",
             identity, bogus, [1, 2], 0.0, "dense", 0,
+            matrix_identity=session.matrix_identity,
         )
 
     item = session.evaluate(0.1, source="effective_mass_five_point")
@@ -543,6 +547,7 @@ def test_isolated_five_point_cache_skips_legacy_and_migrated_spectra(tmp_path):
     assert session.cache_counts == {"hits": 0, "misses": 1, "migrations": 0}
     local_identity = five_point_spectrum_identity(
         kpoint, [1, 2], 1, session.hs_content_fingerprint, session.solver_options,
+        matrix_identity=session.matrix_identity,
     )
     assert (session.spectrum_cache_dir / f"{local_identity}.npz").is_file()
 

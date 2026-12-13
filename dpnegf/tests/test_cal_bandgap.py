@@ -726,7 +726,7 @@ def test_hs_comparison_uses_five_e_minus_five_absolute_tolerance():
     assert not hs_blocks_within_tolerance(h, s, {key: np.zeros((1, 1), dtype=np.float32)}, s)
 
 
-def test_provenance_mismatch_near_hs_reuses_and_migrates_spectra(tmp_path):
+def test_exact_matrix_different_provenance_allows_migration(tmp_path):
     pytest.importorskip("dptb")
     results = tmp_path / "results"
 
@@ -742,12 +742,6 @@ def test_provenance_mismatch_near_hs_reuses_and_migrates_spectra(tmp_path):
     assert first["cache"]["status"] == "miss"
     assert first["cache"]["spectrum_misses"] == 1
     cache_path = results / "hs_blocks.npz"
-    with np.load(cache_path, allow_pickle=False) as archive:
-        arrays = {key: np.array(archive[key], copy=True) for key in archive.files}
-    arrays["h_0"][0, 0] += 4e-5
-    with cache_path.open("wb") as stream:
-        np.savez_compressed(stream, **arrays)
-
     original_version = band_module._package_version
 
     def changed_version(name):
@@ -776,6 +770,46 @@ def test_provenance_mismatch_near_hs_reuses_and_migrates_spectra(tmp_path):
         assert third["cache"]["spectrum_hits"] == 1
         assert third["cache"]["spectrum_misses"] == 0
         assert third["cache"]["spectrum_migrations"] == 0
+
+
+def test_near_matrix_different_content_rejects_migration(tmp_path):
+    pytest.importorskip("dptb")
+    results = tmp_path / "results"
+
+    def calculate():
+        return BandGapCalculator(
+            structure=str(HBN_STRUCTURE), checkpoint=str(HBN_CHECKPOINT),
+            pbc=[False, False, False], results_path=str(results),
+            task_options=_finite_options("dense"),
+        ).compute()
+
+    first = calculate()
+    original_version = band_module._package_version
+    original_predict = BandGapCalculator._predict_blocks
+
+    def changed_version(name):
+        return "test-new-provenance" if name == "dpnegf" else original_version(name)
+
+    def changed_predict(calculator, atoms):
+        h_blocks, s_blocks, atom_norbs, metadata = original_predict(calculator, atoms)
+        h_blocks = {key: np.array(value, copy=True) for key, value in h_blocks.items()}
+        first_key = next(iter(h_blocks))
+        h_blocks[first_key][0, 0] += 4e-5
+        return h_blocks, s_blocks, atom_norbs, metadata
+
+    with (
+        patch("dpnegf.runner.band._package_version", side_effect=changed_version),
+        patch.object(BandGapCalculator, "_predict_blocks", changed_predict),
+    ):
+        second = calculate()
+
+    assert second["cache"]["status"] == "content_verified"
+    assert second["cache"]["content_hit"] is True
+    assert second["cache"]["hs_fingerprint"] != first["cache"]["hs_fingerprint"]
+    assert second["cache"]["spectrum_hits"] == 0
+    assert second["cache"]["spectrum_misses"] == 1
+    assert second["cache"]["spectrum_migrations"] == 0
+    assert second["matrix_identity"] != first["matrix_identity"]
 
 
 def test_provenance_mismatch_with_changed_hs_rejects_old_spectra(tmp_path):
