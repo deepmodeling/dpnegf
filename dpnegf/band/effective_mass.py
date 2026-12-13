@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 
 _ALGORITHM_VERSION = "effective-mass-v1"
 _MASS_CONSTANT_EV_A2 = hbar ** 2 / electron_mass / elementary_charge * 1e20
-_MASS_STATE_VERSION = 3
+_MASS_STATE_VERSION = 4
 _MAX_WINDOW_REFINEMENTS = 2
 
 
@@ -200,15 +200,25 @@ class EffectiveMassCalculator:
         self._five_point_sampling_plans = plans
         return plans
 
+    def _scope_metadata(self):
+        migration = (self.bandgap_result.get("cache") or {}).get("legacy_migration") or {}
+        return {
+            "edge_scope": self.bandgap_result.get("edge_scope"),
+            "global_extrema_verified": self.bandgap_result.get("global_extrema_verified"),
+            "bandgap_search_performed": self.bandgap_result.get("bandgap_search_performed"),
+            "migration_identity": migration.get("migration_identity"),
+        }
+
     def _update_mass_identity(self):
         if self.spectrum_source is None:
             return
         strategy = self.options["sampling_strategy"]
         payload = {
             "algorithm_version": _ALGORITHM_VERSION,
-            "identity_version": "mass-resume-v3",
+            "identity_version": "mass-resume-v4",
             "options": self.options,
             "spectrum_source": self.spectrum_source,
+            "calculation_scope": self._scope_metadata(),
         }
         if strategy == "five_point":
             payload.update({
@@ -312,6 +322,9 @@ class EffectiveMassCalculator:
         if payload.get("options_identity") != self._options_identity:
             log.info("Ignoring effective-mass state with different effective-mass options.")
             return
+        if payload.get("calculation_scope") != self._scope_metadata():
+            log.info("Ignoring effective-mass state with a different local or global scope.")
+            return
         self._edge_states = payload.get("edges", {})
 
     def _spectrum_is_reusable(self):
@@ -334,6 +347,13 @@ class EffectiveMassCalculator:
             "options_identity": self._options_identity,
             "spectrum_source": self.spectrum_source,
             "spectrum_reusable": self._spectrum_is_reusable(),
+            "calculation_scope": self._scope_metadata(),
+            "edge_scope": self.bandgap_result.get("edge_scope"),
+            "global_extrema_verified": self.bandgap_result.get("global_extrema_verified"),
+            "bandgap_search_performed": self.bandgap_result.get("bandgap_search_performed"),
+            "legacy_migration": (
+                (self.bandgap_result.get("cache") or {}).get("legacy_migration")
+            ),
             "options": self.options,
             "edges": self._edge_states,
         }
@@ -540,6 +560,13 @@ class EffectiveMassCalculator:
         if self.inspection is not None and self._session is None and self._evaluate is None:
             return []
         records = []
+        migration = (self.bandgap_result.get("cache") or {}).get("legacy_migration") or {}
+        if (
+            migration.get("strategy") == "local_recompute"
+            and not migration.get("trusted_seed_pool_available", False)
+        ):
+            self._seeded_spectra = records
+            return records
         declared_source = self.bandgap_result.get("spectrum_source")
         if (
             (declared_source is not None and declared_source != self.spectrum_source)
@@ -1102,6 +1129,19 @@ class EffectiveMassCalculator:
                 ),
             ],
         }
+        for key in ("edge_scope", "global_extrema_verified", "bandgap_search_performed"):
+            if key in self.bandgap_result:
+                result[key] = self.bandgap_result[key]
+        migration = (self.bandgap_result.get("cache") or {}).get("legacy_migration")
+        if migration:
+            result["legacy_migration"] = migration
+            result["warnings"].append(
+                "The effective masses were evaluated near inherited historical band-edge "
+                "coordinates. No new global band-edge search was performed; local "
+                "convergence does not establish global VBM or CBM coordinates."
+            )
+            log.info("Effective mass scope: inherited local band edges")
+            log.info("Global extrema verified: false")
         if self._session is not None:
             result["spectrum_cache"] = dict(self._session.cache_counts)
         if runtime is not None:

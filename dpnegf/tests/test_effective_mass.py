@@ -585,6 +585,8 @@ def test_restored_session_migrates_legacy_spectrum_identity(tmp_path):
     _save_cached_spectrum(
         old_path, old_identity, old_spectrum, [1, 2], 0.0, "dense", 0,
         matrix_identity=session.matrix_identity,
+        solver_options=session.solver_options, resolved_method=session.method,
+        selected_backend=session._backend_plan.selected,
     )
 
     item = session.evaluate(0.1)

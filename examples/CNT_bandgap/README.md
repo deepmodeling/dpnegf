@@ -354,9 +354,9 @@ from the last committed local fitting level.
 
 ### Migrate an early cache and compute only effective mass
 
-Early cache directories containing `gap.json`, `hs_blocks.npz`, `bands.npz`,
-and legacy per-k spectra can be migrated explicitly through the existing
-`cache_options`:
+Historical cache directories containing `gap.json` and `hs_blocks.npz` can be
+migrated explicitly through the existing `cache_options`. `bands.npz` and
+per-k spectra are optional inputs for local recomputation:
 
 ```json
 "cache_options": {
@@ -369,25 +369,34 @@ and legacy per-k spectra can be migrated explicitly through the existing
 
 Use a separate output directory. The legacy directory is read-only. This mode
 skips model inference and the global k-grid search, preserves the legacy
-VBM/CBM as band-edge seeds, and runs only band-edge verification plus the
-requested effective-mass calculation. `verify_band_edges=true` performs fresh
-spectrum solves at the VBM/CBM positions and compares all retained bands before
-starting the mass calculation.
+VBM/CBM as local band-edge centers, and runs only band-edge verification plus
+the requested effective-mass calculation. `verify_band_edges=true` performs
+fresh spectrum solves at the VBM/CBM positions and compares the recorded VBM
+and CBM energies before starting the mass calculation. The result is explicitly
+labelled `edge_scope=inherited_local` and `global_extrema_verified=false`;
+local mass convergence does not assert that the inherited coordinates are
+still the global extrema of the current Hamiltonian.
 
-With `reuse_spectra=true`, the migration reconstructs every legacy spectrum
-identity from the current `solver_options`, checks its energies and allowances
-against `bands.npz`, and writes a current matrix-bound v4 cache. The original
-legacy solver configuration must therefore match the six legacy fields
-`method`, `backend`, `dense_limit`, `edge_tol`, `energy_bounds`, and
-`energy_shift`. Matching local mass samples become cache hits; only missing
-points are solved. Set `reuse_spectra=false` to reuse only the legacy band
-edges and recompute all mass samples. Early Dense spectra cannot be migrated
-across the unified Bloch assembly change.
+Matrix identity, edge coordinates, and spectrum trust are checked separately.
+An explicit matrix-identity mismatch always rejects migration. With
+`reuse_spectra=true`, only current-format v5 per-k records with matching matrix
+identity, solver options, resolved backend, finite values, and reusable status
+are imported. Early spectra without a recorded matrix identity, and v4 or older
+spectra, use `strategy=local_recompute`: their energies never enter the formal
+`bands.npz`, adaptive fitting pool, or five-point sampling plan. The migration
+still reuses the historical H/S and edge coordinates, and solves only the local
+points required by verification and the mass algorithm. Missing optional
+spectra produce a warning and the same local-recompute behavior.
 
-The migrated result records `bandgap_search_performed=false`, migration counts,
-and verification diagnostics. Global bandgap convergence is inherited from the
-explicitly selected legacy result; subsequent runs use the normal current
-cache and mass-state recovery.
+Set `reuse_spectra=false` to use only H/S and the historical edge coordinates;
+this mode requires neither `bands.npz` nor `hs_blocks_spectra/`. Newly solved
+local spectra are saved as trusted v5 records. A successful migration writes
+`migration_complete.json`, a migration identity covering the source data,
+structure, solver, backend, and verification settings, and final absolute paths
+in `bandgap_state.json`. Calculation and validation occur in a temporary sibling
+directory and are published only after the whole task returns successfully.
+Changing migration inputs or solver settings requires a new output directory;
+effective-mass fitting options remain governed by the mass resume identity.
 
 The complete user-facing option reference is maintained in this README and the
 tracked input schema in `dpnegf/utils/argcheck.py`.

@@ -243,7 +243,8 @@ def test_near_alias(tmp_path):
     assert counts == dict(hits=0, misses=1, migrations=0)
 
 
-def test_reject_v3(tmp_path):
+@pytest.mark.parametrize("version", [3, 4])
+def test_reject_older_spectrum_versions(tmp_path, version):
     path, gap = _production_case(tmp_path)
 
     def read():
@@ -257,7 +258,7 @@ def test_reject_v3(tmp_path):
     with np.load(cache_file, allow_pickle=False) as archive:
         data = dict(archive)
     metadata = json.loads(data["metadata"].item())
-    metadata["spectrum_cache_version"] = 3
+    metadata["spectrum_cache_version"] = version
     data["metadata"] = np.asarray(json.dumps(metadata))
     np.savez_compressed(cache_file, **data)
     assert read()["misses"] == 1

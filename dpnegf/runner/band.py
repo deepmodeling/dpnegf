@@ -16,6 +16,8 @@ import json
 import logging
 import math
 import os
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
@@ -997,58 +999,164 @@ class BandGapCalculator:
         gap_fig.tight_layout()
         gap_fig.savefig(self.results_path / "gap.png")
 
-    def _compute_legacy_effective_mass(self):
-        if self.results_path is None:
-            raise ValueError("effective_mass_only cache recovery requires an output results path.")
-        from dpnegf.band.bandgap_cache import (
-            BandGapCacheInspector,
-            load_hs_blocks,
-        )
+    def _resume_existing_legacy_migration(self, prepared):
+        from dpnegf.band.bandgap_cache import BandGapCacheInspector, load_hs_blocks
         from dpnegf.band.effective_mass import EffectiveMassCalculator
-        from dpnegf.band.legacy_cache import (
-            legacy_results_directory,
-            migrate_legacy_bandgap_cache,
-            validate_legacy_structure,
-        )
+        from dpnegf.band.legacy_cache import validate_legacy_structure
 
-        source = legacy_results_directory(self.cache_options["legacy_path"]).resolve()
-        self._atoms, mode, axis = self._read_structure()
-        gap_path = self.results_path / "gap.json"
-        if gap_path.is_file():
-            inspection = BandGapCacheInspector(self.results_path).inspect()
-            result = inspection.bandgap_result or {}
-            migration = (result.get("cache") or {}).get("legacy_migration") or {}
-            if not migration or Path(migration.get("source", "")).resolve() != source:
-                raise ValueError("The output gap.json does not belong to the selected legacy cache.")
-            if not inspection.ready:
-                raise ValueError("The migrated bandgap cache is invalid: " + "; ".join(inspection.messages))
-            _, _, atom_norbs, _ = load_hs_blocks(
-                inspection.hs_cache_path, expected_key=result["cache"]["hs_fingerprint"],
+        inspection = BandGapCacheInspector(self.results_path).inspect()
+        result = inspection.bandgap_result or {}
+        migration = (result.get("cache") or {}).get("legacy_migration") or {}
+        requested = prepared["migration"]
+        if not inspection.ready:
+            raise ValueError("The migrated bandgap cache is invalid: " + "; ".join(inspection.messages))
+        if (
+            migration.get("source") != str(prepared["source"])
+            or migration.get("migration_identity") != requested["migration_identity"]
+        ):
+            raise ValueError(
+                "Legacy migration inputs or solver options have changed. "
+                "Use a new output directory."
             )
-            validate_legacy_structure(result, self._atoms, atom_norbs, mode, axis)
-        else:
-            result, self._evaluations = migrate_legacy_bandgap_cache(
-                source, self.results_path, self.task_options,
-                atoms=self._atoms, mode=mode, axis=axis,
-                reuse_spectra=self.cache_options["reuse_spectra"],
-                verify_band_edges=self.cache_options["verify_band_edges"],
-            )
-            self._five_point_evaluations = {}
-            result["solver_statistics"]["stage_wall_seconds"] = (
-                time.perf_counter() - self._gap_stage_started
-            )
-            self._save_outputs(result)
-            log.info(
-                "Legacy bandgap restored without global k search; migrated %d spectra.",
-                result["cache"]["spectrum_migrations"],
-            )
-        mass_path = self.results_path / "effective_mass"
+        _, _, atom_norbs, _ = load_hs_blocks(
+            inspection.hs_cache_path, expected_key=result["cache"]["hs_fingerprint"],
+        )
+        validate_legacy_structure(result, self._atoms, atom_norbs, *self._legacy_structure_mode)
         calculator = EffectiveMassCalculator.from_bandgap_cache(
             self.results_path, options=self.effective_mass_options,
-            results_path=mass_path, plot=self.output_options["plot"],
+            results_path=self.results_path / "effective_mass",
+            plot=self.output_options["plot"],
         )
         result["effective_mass"] = calculator.compute()
         return result
+
+    def _compute_legacy_effective_mass_in_directory(self, staging, prepared):
+        from dpnegf.band.bandgap_cache import BandGapEvaluationSession
+        from dpnegf.band.effective_mass import EffectiveMassCalculator
+        from dpnegf.band.legacy_cache import migrate_legacy_bandgap_cache
+
+        result, self._evaluations = migrate_legacy_bandgap_cache(
+            prepared["source"], staging, self.task_options,
+            atoms=self._atoms, mode=self._legacy_structure_mode[0],
+            axis=self._legacy_structure_mode[1],
+            reuse_spectra=self.cache_options["reuse_spectra"],
+            verify_band_edges=self.cache_options["verify_band_edges"],
+            prepared=prepared,
+        )
+        self._five_point_evaluations = {}
+        result["solver_statistics"]["stage_wall_seconds"] = (
+            time.perf_counter() - self._gap_stage_started
+        )
+        self._save_outputs(result)
+        session = BandGapEvaluationSession(
+            result, self.task_options, staging / "hs_blocks.npz",
+            staging / "hs_blocks_spectra",
+        )
+        session._evaluations.update(self._evaluations)
+        calculator = EffectiveMassCalculator(
+            result, evaluate=session.evaluate, options=self.effective_mass_options,
+            results_path=staging / "effective_mass", plot=self.output_options["plot"],
+            spectrum_source=session.spectrum_source, runtime=session.runtime,
+        )
+        calculator._session = session
+        result["effective_mass"] = calculator.compute()
+        return result
+
+    def _finalize_legacy_migration(self, staging, destination, result):
+        from dpnegf.band.bandgap_cache import (
+            BandGapCacheInspector, _atomic_write_json, write_bandgap_state,
+        )
+
+        disk_path = staging / "gap.json"
+        disk_result = json.loads(disk_path.read_text(encoding="utf-8"))
+        final_hs = destination / "hs_blocks.npz"
+        disk_result["cache"]["path"] = str(final_hs)
+        result["cache"]["path"] = str(final_hs)
+        _atomic_write_json(disk_path, disk_result)
+        run_config = destination.parent / "run_config.json"
+        write_bandgap_state(
+            staging, disk_result, self.task_options, structure=self.structure,
+            checkpoint=None, run_config=run_config if run_config.is_file() else None,
+        )
+        migration = disk_result["cache"]["legacy_migration"]
+        _atomic_write_json(staging / "migration_complete.json", {
+            "schema_version": 1,
+            "migration_version": migration["migration_version"],
+            "migration_identity": migration["migration_identity"],
+            "matrix_identity": disk_result["matrix_identity"],
+            "status": "complete",
+        })
+        inspection = BandGapCacheInspector(staging).inspect()
+        if not inspection.ready:
+            raise ValueError(
+                "The staged legacy migration is incomplete: " + "; ".join(inspection.messages)
+            )
+        if not (staging / "effective_mass" / "effective_mass.json").is_file():
+            raise ValueError("The staged legacy migration lacks effective-mass output.")
+
+    def _compute_legacy_effective_mass(self):
+        if self.results_path is None:
+            raise ValueError("effective_mass_only cache recovery requires an output results path.")
+        from dpnegf.band.legacy_cache import (
+            legacy_results_directory, prepare_legacy_migration,
+        )
+
+        source = legacy_results_directory(self.cache_options["legacy_path"]).resolve()
+        destination = self.results_path.resolve()
+        if source == destination:
+            raise ValueError("Legacy recovery must write to a separate output directory.")
+        self._atoms, mode, axis = self._read_structure()
+        self._legacy_structure_mode = (mode, axis)
+        prepared = prepare_legacy_migration(
+            source, self.task_options, atoms=self._atoms, mode=mode, axis=axis,
+            reuse_spectra=self.cache_options["reuse_spectra"],
+            verify_band_edges=self.cache_options["verify_band_edges"],
+        )
+        if (destination / "migration_complete.json").is_file():
+            return self._resume_existing_legacy_migration(prepared)
+        if destination.exists() and any(destination.iterdir()):
+            raise ValueError(
+                "The legacy migration destination is nonempty or was produced by an older "
+                "implementation. Use a new output directory."
+            )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        lock_name = hashlib.sha256(str(destination).encode("utf-8")).hexdigest()[:16]
+        lock_path = destination.parent / f".dpnegf-migration-{lock_name}.lock"
+        try:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise RuntimeError(
+                f"Another legacy migration is publishing to {destination}: {lock_path}"
+            ) from exc
+        os.close(lock_fd)
+        staging = Path(tempfile.mkdtemp(
+            prefix=".dpnegf-migration-", dir=destination.parent,
+        ))
+        published = False
+        original_results_path = self.results_path
+        try:
+            self.results_path = staging
+            result = self._compute_legacy_effective_mass_in_directory(staging, prepared)
+            self._finalize_legacy_migration(staging, destination, result)
+            if destination.exists():
+                destination.rmdir()
+            os.replace(staging, destination)
+            published = True
+            self.results_path = destination
+            log.info(
+                "Legacy bandgap restored without global k search; strategy=%s, migrated %d spectra.",
+                result["cache"]["legacy_migration"]["strategy"],
+                result["cache"]["spectrum_migrations"],
+            )
+            return result
+        finally:
+            self.results_path = destination if published else original_results_path
+            if staging.exists():
+                shutil.rmtree(staging)
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                pass
 
     def compute(self):
         """Compute and return a JSON-compatible result dictionary."""

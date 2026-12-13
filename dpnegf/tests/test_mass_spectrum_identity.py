@@ -8,6 +8,7 @@ from ase import Atoms
 
 import dpnegf.band.spectrum as spectrum_module
 from dpnegf.band.bandgap_cache import (
+    BandGapEvaluationSession,
     _json_fingerprint,
     _spectrum_identity,
     bandgap_result_identity,
@@ -15,6 +16,7 @@ from dpnegf.band.bandgap_cache import (
     hs_blocks_content_fingerprint,
     load_hs_blocks,
     write_bandgap_state,
+    _load_cached_spectrum,
 )
 from dpnegf.band.effective_mass import BandGapNotConvergedError, EffectiveMassCalculator
 from dpnegf.band.solver_utils import normalize_solver_options
@@ -133,7 +135,7 @@ def _legacy_spectrum_identity(method):
     options = normalize_solver_options({"method": method})
     selected_backend = None if method == "dense" else options["backend"]
     return _json_fingerprint({
-        "spectrum_cache_version": 4,
+        "spectrum_cache_version": 5,
         "algorithm_version": "realspace-blocks-v3",
         "hs_cache_key": "toy",
         "matrix_identity": "matrix",
@@ -443,21 +445,27 @@ def _legacy_calculator(legacy_path, results_path):
     )
 
 
-def test_legacy_effective_mass_only_migrates_spectra_and_warms_up(tmp_path):
+def test_unverified_legacy_uses_local_recompute(tmp_path):
     legacy = _legacy_cache_case(tmp_path / "legacy")
     output = tmp_path / "migrated"
     first = _legacy_calculator(legacy, output).compute()
+    migration = first["cache"]["legacy_migration"]
     assert first["bandgap_search_performed"] is False
     assert first["cache"]["inference_performed"] is False
-    assert first["cache"]["spectrum_migrations"] == 4
+    assert first["cache"]["spectrum_migrations"] == 0
+    assert migration["strategy"] == "local_recompute"
+    assert migration["source_matrix_verified"] is False
     assert first["band_edge_verification"]["kpoints_checked"] == 1
-    assert first["effective_mass"]["spectrum_cache"]["hits"] > 0
+    assert first["effective_mass"]["spectrum_cache"]["misses"] > 0
     assert (output / "effective_mass/state.json").is_file()
     assert "matrix_identity" not in json.loads((legacy / "gap.json").read_text())
 
     second = _legacy_calculator(legacy, output).compute()
     assert second["effective_mass"]["spectrum_cache"]["misses"] == 0
     assert second["effective_mass"]["solver_statistics"]["inertia_attempts"] == 0
+    state = json.loads((output / "bandgap_state.json").read_text())
+    assert state["hs_cache_file"] == str(output / "hs_blocks.npz")
+    assert state["spectrum_cache_dir"] == str(output / "hs_blocks_spectra")
 
 
 def test_legacy_effective_mass_only_rejects_overwritten_hs(tmp_path):
@@ -482,18 +490,67 @@ def test_legacy_missing_files_log_resolved_paths(tmp_path, caplog):
             _legacy_calculator(legacy, tmp_path / "migrated").compute()
     message = str(error.value)
     assert str(legacy) in message
-    for name in ("gap.json", "hs_blocks.npz", "bands.npz"):
+    for name in ("gap.json", "hs_blocks.npz"):
         assert str(legacy / name) in message
     assert "Legacy cache directory" in caplog.text
     assert str(legacy / "gap.json") in caplog.text
 
 
-def test_legacy_missing_spectrum_directory_logs_error(tmp_path, caplog):
+def test_legacy_missing_spectrum_directory_recomputes_locally(tmp_path, caplog):
     legacy = _legacy_cache_case(tmp_path / "legacy")
     spectra = legacy / "hs_blocks_spectra"
     shutil.rmtree(spectra)
-    with caplog.at_level(logging.ERROR, logger="dpnegf.band.legacy_cache"):
-        with pytest.raises(ValueError, match="reuse_spectra=false") as error:
-            _legacy_calculator(legacy, tmp_path / "migrated").compute()
-    assert str(spectra) in str(error.value)
+    with caplog.at_level(logging.WARNING, logger="dpnegf.band.legacy_cache"):
+        result = _legacy_calculator(legacy, tmp_path / "migrated").compute()
+    assert result["cache"]["legacy_migration"]["strategy"] == "local_recompute"
+    assert result["cache"]["spectrum_migrations"] == 0
     assert str(spectra) in caplog.text
+
+
+def test_reject_v4_unverified_spectrum(tmp_path):
+    path, gap = _production_case(tmp_path)
+    options = {"method": "dense"}
+    session = BandGapEvaluationSession(
+        gap, {"solver_options": options}, path / "hs_blocks.npz", path / "spectra",
+    )
+    session.evaluate(0.25)
+    current_path, = (path / "spectra").glob("*.npz")
+    with np.load(current_path, allow_pickle=False) as archive:
+        data = dict(archive)
+    metadata = json.loads(data["metadata"].item())
+    old_identity = _json_fingerprint({
+        "spectrum_cache_version": 4,
+        "algorithm_version": "realspace-blocks-v3",
+        "hs_cache_key": "toy",
+        "matrix_identity": session.matrix_identity,
+        "kpoint_fractional": [0.0, 0.0, 0.25],
+        "occupied_bands": 2,
+        "band_indices": [1, 2, 3, 4],
+        "solver_options": normalize_solver_options(options),
+        "resolved_method": "dense",
+        "selected_inertia_backend": None,
+        "assembly_version": "bloch-matrix-pair-v1",
+    })
+    old_path = path / "spectra" / f"{old_identity}.npz"
+    metadata["identity"] = old_identity
+    metadata["spectrum_cache_version"] = 4
+    data["metadata"] = np.asarray(json.dumps(metadata))
+    np.savez_compressed(old_path, **data)
+    assert _load_cached_spectrum(
+        old_path, old_identity, gap["band_indices"],
+        matrix_identity=session.matrix_identity,
+    ) is None
+    metadata["spectrum_cache_version"] = 5
+    data["metadata"] = np.asarray(json.dumps(metadata))
+    np.savez_compressed(old_path, **data)
+    assert _load_cached_spectrum(
+        old_path, current_path.stem, gap["band_indices"],
+        matrix_identity=session.matrix_identity, solver_options=options,
+        resolved_method="dense", selected_backend=None,
+    ) is None
+    current_path.unlink()
+    restored = BandGapEvaluationSession(
+        gap, {"solver_options": options}, path / "hs_blocks.npz", path / "spectra",
+    )
+    restored.evaluate(0.25)
+    assert restored.cache_counts["misses"] == 1

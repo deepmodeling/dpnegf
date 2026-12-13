@@ -87,7 +87,7 @@ def build_spectrum_source(
     five_point_isolated,
 ):
     payload = {
-        "version": "spectrum-source-v3",
+        "version": "spectrum-source-v4",
         "hs_content_fingerprint": str(hs_content_fingerprint),
         "solver_options": normalize_solver_options(solver_options),
         "occupied_bands": int(occupied_bands),

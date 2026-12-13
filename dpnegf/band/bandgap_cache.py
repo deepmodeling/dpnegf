@@ -29,7 +29,8 @@ from dpnegf.band.spectrum import (
 log = logging.getLogger(__name__)
 
 _CACHE_VERSION = 2
-_SPECTRUM_CACHE_VERSION = 4
+_SPECTRUM_CACHE_VERSION = 5
+_LEGACY_MIGRATION_VERSION = 2
 _ALGORITHM_VERSION = "realspace-blocks-v3"
 _BANDGAP_STATE_VERSION = 1
 _HS_CACHE_ABS_TOL = 5e-5
@@ -79,7 +80,8 @@ def bandgap_result_identity(result) -> str:
         "structure_mode", "periodic_axis", "cell_angstrom", "pbc",
         "occupied_bands", "band_indices", "vbm_eV", "vbm_k_fractional",
         "cbm_eV", "cbm_k_fractional", "signed_gap_eV", "gap_status",
-        "converged", "matrix_identity",
+        "converged", "matrix_identity", "edge_scope",
+        "global_extrema_verified", "bandgap_search_performed",
     )
     payload = {key: result.get(key) for key in keys}
     payload["hs_fingerprint"] = (result.get("cache") or {}).get("hs_fingerprint")
@@ -249,7 +251,10 @@ def _spectrum_identity(
     return _json_fingerprint(payload)
 
 
-def _load_cached_spectrum(path, identity, ranks, *, matrix_identity, metadata_out=None):
+def _load_cached_spectrum(
+    path, identity, ranks, *, matrix_identity, metadata_out=None,
+    solver_options=None, resolved_method=None, selected_backend=None,
+):
     if path is None or not path.is_file():
         return None
     try:
@@ -263,6 +268,19 @@ def _load_cached_spectrum(path, identity, ranks, *, matrix_identity, metadata_ou
                 return None
             if metadata.get("spectrum_reusable") is not True:
                 return None
+            if solver_options is not None:
+                expected_options = normalize_solver_options(solver_options)
+                expected_method = resolved_method or expected_options["method"]
+                expected_backend = (
+                    None if expected_method == "dense"
+                    else selected_backend or expected_options["backend"]
+                )
+                if (
+                    metadata.get("solver_options") != expected_options
+                    or metadata.get("resolved_method") != expected_method
+                    or metadata.get("selected_inertia_backend") != expected_backend
+                ):
+                    return None
             cached_ranks = np.asarray(archive["band_indices"], dtype=int).tolist()
             values = np.asarray(archive["eigenvalues_eV"], dtype=float)
             allowances = np.asarray(archive["band_allowances_eV"], dtype=float)
@@ -270,7 +288,13 @@ def _load_cached_spectrum(path, identity, ranks, *, matrix_identity, metadata_ou
                 cached_ranks != list(map(int, ranks))
                 or values.shape != (len(ranks),)
                 or allowances.shape != (len(ranks),)
+                or not np.all(np.isfinite(values))
+                or not np.all(np.isfinite(allowances))
+                or not np.all(allowances >= 0.0)
             ):
+                return None
+            allowance = float(metadata["allowance_eV"])
+            if not np.isfinite(allowance) or allowance < 0.0:
                 return None
             spectrum = {
                 rank: (float(value), float(allowance))
@@ -441,6 +465,42 @@ class BandGapCacheInspector:
             result = json.loads(gap_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             return self._report("cache_invalid", messages=[f"Could not read gap.json: {exc}"], legacy=legacy)
+
+        migration = (result.get("cache") or {}).get("legacy_migration")
+        if migration:
+            marker_path = self.results_dir / "migration_complete.json"
+            try:
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return self._report(
+                    "cache_invalid", bandgap_result=result, legacy=legacy,
+                    messages=[
+                        "This output was produced by an older or incomplete legacy migration. "
+                        "Use a new output directory."
+                    ],
+                )
+            if (
+                migration.get("migration_version") != _LEGACY_MIGRATION_VERSION
+                or marker.get("migration_version") != _LEGACY_MIGRATION_VERSION
+                or marker.get("schema_version") != 1
+                or marker.get("status") != "complete"
+                or not migration.get("migration_identity")
+                or marker.get("migration_identity") != migration.get("migration_identity")
+                or marker.get("matrix_identity") != result.get("matrix_identity")
+            ):
+                return self._report(
+                    "cache_invalid", bandgap_result=result, legacy=legacy,
+                    messages=[
+                        "Legacy migration metadata or its completion marker is invalid. "
+                        "Use a new output directory."
+                    ],
+                )
+        if state is not None and state.get("matrix_identity") is not None:
+            if state["matrix_identity"] != result.get("matrix_identity"):
+                return self._report(
+                    "cache_invalid", bandgap_result=result, legacy=False,
+                    messages=["Bandgap state and gap.json disagree about the matrix identity."],
+                )
 
         converged = bool(result.get("converged", False))
         if state is not None:
@@ -682,7 +742,8 @@ class BandGapEvaluationSession:
         cache_metadata = {}
         cached = _load_cached_spectrum(
             path, identity, self.ranks, matrix_identity=self.matrix_identity,
-            metadata_out=cache_metadata,
+            metadata_out=cache_metadata, solver_options=self.solver_options,
+            resolved_method=self.method, selected_backend=self._backend_plan.selected,
         ) if self.cache_options["use_saved"] else None
         snapshot = self.runtime.stats.snapshot()
         if cached is None:
@@ -751,7 +812,8 @@ class BandGapEvaluationSession:
             cache_metadata = {}
             cached = _load_cached_spectrum(
                 path, identity, self.ranks, matrix_identity=self.matrix_identity,
-                metadata_out=cache_metadata,
+                metadata_out=cache_metadata, solver_options=self.solver_options,
+                resolved_method=self.method, selected_backend=self._backend_plan.selected,
             ) if self.cache_options["use_saved"] else None
             snapshot = self.runtime.stats.snapshot()
             migrated = False
@@ -761,6 +823,8 @@ class BandGapEvaluationSession:
                     cached = _load_cached_spectrum(
                         legacy_path, legacy_identity, self.ranks,
                         matrix_identity=self.matrix_identity, metadata_out=cache_metadata,
+                        solver_options=self.solver_options, resolved_method=self.method,
+                        selected_backend=self._backend_plan.selected,
                     )
                     if cached is not None:
                         migrated = True
