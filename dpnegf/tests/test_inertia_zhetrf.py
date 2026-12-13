@@ -230,7 +230,7 @@ def test_memory_error_falls_back_but_numerical_failure_propagates(monkeypatch):
     monkeypatch.setattr(
         spectrum_module,
         "_zhetrf_negative_count",
-        lambda value: (_ for _ in ()).throw(MemoryError("test allocation failure")),
+        lambda value, **kwargs: (_ for _ in ()).throw(MemoryError("test allocation failure")),
     )
     negative_count, _ = _inertia_ops({"backend": "zhetrf"})
     assert negative_count(matrix) == 1
@@ -238,7 +238,7 @@ def test_memory_error_falls_back_but_numerical_failure_propagates(monkeypatch):
     monkeypatch.setattr(
         spectrum_module,
         "_zhetrf_negative_count",
-        lambda value: (_ for _ in ()).throw(UnreliableInertia("unresolved")),
+        lambda value, **kwargs: (_ for _ in ()).throw(UnreliableInertia("unresolved")),
     )
     negative_count, _ = _inertia_ops({"backend": "zhetrf"})
     with pytest.raises(UnreliableInertia, match="unresolved"):
@@ -249,12 +249,12 @@ def test_contract_error_does_not_fall_back(monkeypatch):
     monkeypatch.setattr(
         spectrum_module,
         "_zhetrf_negative_count",
-        lambda value: (_ for _ in ()).throw(BackendContractError("bad factor")),
+        lambda value, **kwargs: (_ for _ in ()).throw(BackendContractError("bad factor")),
     )
     monkeypatch.setattr(
         spectrum_module,
         "_checked_superlu_negative_count",
-        lambda value: (_ for _ in ()).throw(AssertionError("unexpected fallback")),
+        lambda value, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected fallback")),
     )
     negative_count, _ = _inertia_ops({"backend": "zhetrf"})
     with pytest.raises(BackendContractError, match="bad factor"):
@@ -271,9 +271,9 @@ def test_shift_invert_backend_uses_requested_inertia_backend(
     real_zhetrf = spectrum_module._zhetrf_negative_count
     real_superlu = spectrum_module._checked_superlu_negative_count
 
-    def count_zhetrf(matrix):
+    def count_zhetrf(matrix, **kwargs):
         zhetrf_calls.append(matrix)
-        return real_zhetrf(matrix)
+        return real_zhetrf(matrix, **kwargs)
 
     def count_superlu(matrix):
         superlu_calls.append(matrix)
@@ -314,11 +314,11 @@ def test_inertia_bisection_retries_unreliable_zhetrf_probe(monkeypatch):
     failures = []
     real = spectrum_module._zhetrf_negative_count
 
-    def fail_at_zero(matrix):
+    def fail_at_zero(matrix, **kwargs):
         if np.array_equal(matrix.toarray(), h.toarray()):
             failures.append(0.0)
             raise UnreliableInertia("probe landed on an eigenvalue")
-        return real(matrix)
+        return real(matrix, **kwargs)
 
     monkeypatch.setattr(spectrum_module, "_zhetrf_negative_count", fail_at_zero)
     h = sparse.diags(np.linspace(-5.0, 5.0, 65), dtype=np.complex128, format="csr")
@@ -333,13 +333,13 @@ def test_shift_invert_retries_unreliable_window_probe(monkeypatch):
     real = spectrum_module._zhetrf_negative_count
     state = {"failed": False}
 
-    def fail_once_after_overlap(matrix):
+    def fail_once_after_overlap(matrix, **kwargs):
         if matrix.shape == s.shape and np.array_equal(matrix.toarray(), s.toarray()):
-            return real(matrix)
+            return real(matrix, **kwargs)
         if not state["failed"]:
             state["failed"] = True
             raise UnreliableInertia("unresolved window probe")
-        return real(matrix)
+        return real(matrix, **kwargs)
 
     monkeypatch.setattr(spectrum_module, "_zhetrf_negative_count", fail_once_after_overlap)
     hint = 0.5 * (expected[31] + expected[32])
@@ -357,9 +357,9 @@ def test_shift_invert_final_fallback_uses_zhetrf(monkeypatch):
     calls = []
     real = spectrum_module._zhetrf_negative_count
 
-    def count(matrix):
+    def count(matrix, **kwargs):
         calls.append(matrix)
-        return real(matrix)
+        return real(matrix, **kwargs)
 
     monkeypatch.setattr(spectrum_module, "_zhetrf_negative_count", count)
     monkeypatch.setattr(

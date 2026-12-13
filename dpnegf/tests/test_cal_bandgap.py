@@ -146,6 +146,7 @@ def test_cnt_example_solver_inputs_differ_only_in_backend():
     zhetrf = json.loads((example / "input_zhetrf.json").read_text())
     assert superlu["task_options"]["solver_options"]["backend"] == "superlu"
     assert zhetrf["task_options"]["solver_options"]["backend"] == "zhetrf"
+    assert superlu["task_options"]["effective_mass_options"]["sampling_strategy"] == "five_point"
     superlu["task_options"]["solver_options"]["backend"] = "zhetrf"
     assert superlu == zhetrf
 
@@ -538,9 +539,12 @@ def test_shift_invert_warm_start_seeded_from_nearest_k(monkeypatch):
     hints = []
     original = band_module._solve_shift_invert
 
-    def recording(hamiltonian, overlap, ranks, solver_options, shift_hint=None):
+    def recording(hamiltonian, overlap, ranks, solver_options, shift_hint=None, **kwargs):
         hints.append(shift_hint)
-        return original(hamiltonian, overlap, ranks, solver_options, shift_hint=shift_hint)
+        return original(
+            hamiltonian, overlap, ranks, solver_options,
+            shift_hint=shift_hint, **kwargs,
+        )
 
     monkeypatch.setattr(band_module, "_solve_shift_invert", recording)
     calculator = BandGapCalculator(
