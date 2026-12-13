@@ -16,6 +16,7 @@ real-space H/S blocks through the two-level cache.
 | `nnenv.cnt.pth` | DeePTB e3 checkpoint for carbon (~21 MB) used for the H/S inference |
 | `input_superlu.json` | CLI configuration using checked SuperLU inertia counting |
 | `input_zhetrf.json` | The same configuration using LAPACK ZHETRF Hermitian inertia counting |
+| `input_five_point_optimized.json` | ZHETRF with configurable resources, gap-window warm starts, and grouped Bloch assembly |
 | `run_api.py` | the same calculation through the `BandGapCalculator` Python API |
 | `output_cli/` | SuperLU CLI outputs (created by the run) |
 | `output_zhetrf/` | ZHETRF CLI outputs (created by the run) |
@@ -82,10 +83,10 @@ input files except for the documented `backend` switch.
 "effective_mass_options": {
   "relative_tol": 0.05,      // relative tolerance for local density and fitting-window convergence
   "absolute_tol": 0.01,      // absolute mass tolerance in units of the free-electron mass m0
-  "position_tol": 1e-5,      // fractional axial tolerance for automatic band-edge refinement
+  "position_tol": 1e-2,      // fractional axial tolerance for automatic band-edge refinement
   "initial_half_width": null,// local fractional fitting half-width; null = inferred from the final global grid
-  "max_refinements": 4,      // maximum density level per fitting window (5, 9, 17, ... local points)
-  "sampling_strategy": "adaptive" // reuse nonuniform local samples; fall back to nested grids on failed checks
+  "max_refinements": 4,      // five_point: at most four step-halving refinements per center
+  "sampling_strategy": "five_point" // Richardson-extrapolated five-point derivatives
 }
 ```
 
@@ -102,16 +103,17 @@ convergence path.
 
 ### Five-point finite-difference strategy
 
-Set `"sampling_strategy": "five_point"` to replace the local fitting grids with
-Richardson-extrapolated five-point derivatives. The default remains `adaptive`;
-the other strategies are unchanged. A five-point configuration is:
+The shipped CNT inputs select `"sampling_strategy": "five_point"`, while the
+library default remains `adaptive`. Five-point sampling replaces the local
+fitting grids with Richardson-extrapolated five-point derivatives; the other
+strategies are unchanged. A five-point configuration is:
 
 ```jsonc
 "effective_mass_options": {
   "sampling_strategy": "five_point",
   "initial_half_width": 0.0078125, // fractional-k outer half-width; null uses one final global-grid spacing
   "max_refinements": 4,            // at most four halvings after the initial template at the same center
-  "position_tol": 1e-5,            // fractional-k stationary-position tolerance
+  "position_tol": 1e-2,            // fractional-k stationary-position tolerance used by the shipped inputs
   "absolute_tol": 0.01,            // m0
   "relative_tol": 0.05
 }
@@ -184,6 +186,46 @@ The two input files differ only in `solver_options.backend`; their physical
 parameters, k-grid search, energy tolerances and effective-mass settings are
 identical.
 
+Run the Phase 2 optimized configuration:
+
+```bash
+dpnegf run input_five_point_optimized.json \
+  -i nnenv.cnt.pth \
+  -stu cnt7_0_len6.xyz \
+  -o output_optimized
+```
+
+This configuration explicitly selects `"shift_hint_policy": "gap_window"` and
+`"bloch_assembly": "grouped"`. The library defaults remain `midgap` and
+`direct`. It also raises the ZHETRF limits to 4096 orbitals and 1024 MiB; the
+2184-orbital example already fits the default 3000-orbital and 512-MiB limits.
+`gap.json` and `effective_mass/effective_mass.json` report separate real-call
+statistics for the bandgap and effective-mass stages.
+
+For a controlled comparison, `benchmarks/benchmark_cnt_bandgap.py` provides the
+A/B/C/D/E matrix from `ai_docs/five_point_opt.md`: SuperLU/midgap/direct (A),
+ZHETRF/midgap/direct (B), ZHETRF/gap-window/direct (C),
+ZHETRF/midgap/grouped (D), and ZHETRF/gap-window/grouped (E). It uses a frozen
+H/S file, an empty per-run spectrum cache, one BLAS thread, and a fresh process:
+
+```bash
+python benchmarks/benchmark_cnt_bandgap.py \
+  --variant E --output benchmark_results/E_1 \
+  --hs-cache /path/to/current/hs_blocks.npz
+```
+
+The full mode also exports a bandgap-only snapshot. Reuse it with an empty mass
+output directory to measure the effective-mass stage independently:
+
+```bash
+python benchmarks/benchmark_cnt_bandgap.py \
+  --variant E --mode mass --output benchmark_results/mass_E_1 \
+  --bandgap-cache benchmark_results/E_1/gap_snapshot
+```
+
+Each summary records wall and CPU time, stage timings, assembly and inertia
+costs, real backend calls, cache counts, numerical results, and peak RSS.
+
 The first run performs the e3 inference and solves the nested k grids; on this
 structure each sparse solve takes tens of seconds on CPU, so expect a few
 minutes for the bandgap (about 6 minutes for inference plus the 9-point and
@@ -232,10 +274,13 @@ For the (7,0) CNT the calculator reports a direct gap at Γ:
 - `converged = true` at the 17-point grid: VBM/CBM are unchanged between the
   9- and 17-point grids (flat band edges at Γ), and `min_nk = 17` is the
   first grid allowed to accept the criterion, recorded in `k_convergence`;
-- with `max_refinements = 2`, the independently resumed legacy-cache example
-  gives electron and hole masses of approximately `0.18115 m0` and `0.12276 m0`
-  along z at Γ; both pass density and fitting-window checks at a final
-  fractional half-width of `0.03125`;
+- the shipped `five_point` inputs give a converged electron mass of approximately
+  `0.18106 m0`; the hole edge at Γ is classified as `degenerate_edge`, with
+  `mass_over_m0 = null` and overall effective-mass status `partially_converged`;
+- the independently resumed adaptive legacy-cache example with
+  `max_refinements = 2` gives electron and hole masses of approximately
+  `0.18115 m0` and `0.12276 m0` along z at Γ; both pass density and
+  fitting-window checks at a final fractional half-width of `0.03125`;
 - solver entries per k point are `shift-invert`, with the inertia-probe count
   in `k_spectra` showing the warm start (the first k point needs a coarse
   shift location, later k points only need the window-verification probes).
