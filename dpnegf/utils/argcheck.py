@@ -297,7 +297,9 @@ def output_options():
                       "automatically enabled for this output. Each energy's coefficients are transferred to CPU "
                       "and saved separately under trans_eigchannel/kXXXXXX/eXXXXXXXX.pth before proceeding; "
                       "negf.out.pth contains file indices. Each channel record also includes the full "
-                      "eigenvalue spectrum. Selection and layout follow trans_eigs_options. Default: False.")),
+                      "eigenvalue spectrum and signed mulliken_weights [device atoms, selected channels] "
+                      "in original atom order (None for unknown mappings). Selection and coefficient "
+                      "layout follow trans_eigs_options. Default: False.")),
         Argument("conductance", bool, optional=True, default=False, 
                  doc="Write zero-bias non-SCF conductance; requires unit=eV and ele_T>0."),
         Argument("density", bool, optional=True, default=False, doc="Write electron density."),

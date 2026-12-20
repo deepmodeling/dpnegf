@@ -5,18 +5,28 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from examples.transmission_eigenchannels.run_cnt55 import plot_results
+
+def load_channel(results, out, energy):
+    """Read one channel record without loading the other energy files."""
+    if len(out['k']) != 1:
+        raise ValueError('This example plot expects exactly one k point')
+    entries = out['trans_eigchannel'][str(out['k'][0])]
+    entry = min(entries, key=lambda item: abs(float(item['energy']) - energy))
+    if not np.isclose(float(entry['energy']), energy, atol=1e-7, rtol=0):
+        raise ValueError(f'Channel energy {energy} eV is absent from the saved grid')
+    return torch.load(results / entry['path'], map_location='cpu', weights_only=False)
 
 
 def main():
+    from examples.transmission_eigenchannels.run_cnt55 import plot_results
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='Directory passed to dpnegf run -o')
     parser.add_argument('--energy', type=float, default=0., help='Requested channel energy (eV)')
     args = parser.parse_args()
     results = args.output / 'results'
     out = torch.load(results / 'negf.out.pth', map_location='cpu', weights_only=False)
-    if len(out['k']) != 1:
-        parser.error('This example plot expects exactly one k point')
+    channels = load_channel(results, out, args.energy)
     k = str(out['k'][0])
     spectrum = []
     for record in out['trans_eigvals'][k]:
@@ -25,12 +35,6 @@ def main():
         spectrum.append([float(record['energy']), *top, float(record['T_spectral']),
                          float(record['T_caroli_raw'])])
     spectrum = np.asarray(spectrum)
-    entries = out['trans_eigchannel'][k]
-    entry = min(entries, key=lambda item: abs(float(item['energy']) - args.energy))
-    if not np.isclose(float(entry['energy']), args.energy, atol=1e-7, rtol=0):
-        parser.error(f'Channel energy {args.energy} eV is absent from the saved grid')
-    # Load only the selected energy; the scan's coefficients stay on disk.
-    channels = torch.load(results / entry['path'], map_location='cpu', weights_only=False)
     if channels['basis_order'] != 'original' or channels['coefficients'].shape[1] != 2:
         parser.error('Plots require two channels in original orbital order')
     import json

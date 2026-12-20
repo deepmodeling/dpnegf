@@ -81,7 +81,7 @@ def context_from_model(model, nblocks, energy, eta_lead=1e-5, eta_device=1e-8):
                                [s1] * (nblocks - 1), [s1.mH] * (nblocks - 1),
                                left, right, eta_device=eta_device, eta_lead=eta_lead, kpoint=[0., 0., 0.],
                                # Repeated unit atoms and H/S blocks share this explicit order.
-                               orbital_map=torch.arange(n * nblocks))
+                               orbital_map=torch.arange(n * nblocks), atom_norbs=[1] * (n * nblocks))
     return context, unit.repeat((1, 1, nblocks))
 
 
@@ -179,6 +179,10 @@ def plot_results(output, spectrum, atoms, channels):
     fig.savefig(output / 'eigenchannels.png', dpi=180)
     plt.close(fig)
 
+    if channels.get('mulliken_weights') is not None:
+        from examples.transmission_eigenchannels.plot_mulliken import plot_mulliken
+        plot_mulliken(output, atoms, channels)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -239,6 +243,7 @@ def main():
     print('saved', args.output / 'trans_eigs.pth')
     print('spectrum:', args.output / 'transmission_spectrum.csv')
     print('plots:', args.output / 'transmission_eigenvalues.png', args.output / 'eigenchannels.png')
+    print('Mulliken:', args.output / 'mulliken_weights.png', args.output / 'mulliken_weights.csv')
 
 
 if __name__ == '__main__':
