@@ -1,0 +1,44 @@
+{
+  "device": "cpu",
+  "dtype": "float32",
+  "task_options": {
+    "task": "cal_bandgap",
+    "structure_options": {
+      "mode": "periodic",
+      "pbc": [false, false, true]
+    },
+    "occupation_options": {
+      "nel_atom": {"C": 4.0}
+    },
+    "solver_options": {
+      "method": "shift-invert",
+      "backend": "zhetrf",
+      "dense_limit": 1000,
+      "zhetrf_max_n": 4096,
+      "zhetrf_max_workspace_mib": 1024,
+      "shift_hint_policy": "gap_window",
+      "bloch_assembly": "grouped"
+    },
+    "output_options": {
+      "bands_per_side": 4,
+      "plot": true,
+      "wavefunction": true
+    },
+    "wavefunction_options": {
+      "kpoints": ["VBM", "CBM", [0.0, 0.0, 0.173]],
+      "bands": ["VB-1", "VB", "CB", "CB+1"],
+      "solver": "auto",
+      "projection": "mulliken",
+      "save_coefficients": true,
+      "degeneracy_tol": 1e-5,
+      "plot_degenerate_sum": true,
+      "plot": true,
+      "plot_types": ["atomic", "axial"]
+    },
+    "cache_options": {
+      "mode": "normal",
+      "use_saved": true,
+      "save": true
+    }
+  }
+}

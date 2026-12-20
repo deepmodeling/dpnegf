@@ -72,6 +72,40 @@ def _model(dtype=DT, device='cpu', rectangular=False, eta=.001):
 
 
 @pytest.mark.parametrize('incoming', ['left', 'right'])
+@pytest.mark.parametrize('layout', ['original', 'blocks'])
+def test_mulliken_dense_reference(incoming, layout):
+    c, _, s, *_ = _model()
+    c = replace(c, atom_norbs=[2, 3, 4])
+    result = transmission_eigenchannels(c, incoming=incoming, return_format=layout,
+                                       channel_indices=[1, 0])
+    coeff = result['coefficients']
+    block = coeff[c.orbital_map] if layout == 'original' else torch.cat(coeff)
+    orbital = (block.conj() * (s @ block)).real[c.orbital_map.argsort()]
+    expected = torch.stack([part.sum(0) for part in orbital.split([2, 3, 4])])
+    weights = result['mulliken_weights']
+    torch.testing.assert_close(weights, expected, atol=1e-12, rtol=1e-11)
+    torch.testing.assert_close(weights.sum(0), (block.mH @ s @ block).diagonal().real,
+                               atol=1e-12, rtol=1e-11)
+    assert transmission_eigenchannels(c, n_channels=0)['mulliken_weights'].shape == (3, 0)
+
+
+def test_signed_mulliken_weights():
+    from dpnegf.negf.trans_eigs import _mulliken_weights
+
+    s = torch.tensor([[1., .5j], [-.5j, 1.]], dtype=DT)
+    eye = torch.eye(2, dtype=DT)
+    c = TransportContext(0., [eye], [s], [], [], [], [], -1j * eye, -1j * eye,
+                         orbital_map=[0, 1], atom_norbs=[1, 1])
+    coeff = torch.tensor([[.25], [1j]], dtype=DT)
+    expected = torch.tensor([[-.0625], [.875]], dtype=torch.float64)
+    for phase in (1, 1j):
+        torch.testing.assert_close(_mulliken_weights(c, [phase * coeff]), expected,
+                                   atol=1e-14, rtol=0)
+    with pytest.raises(ValueError, match='atom_norbs'):
+        replace(c, atom_norbs=[1, 2])
+
+
+@pytest.mark.parametrize('incoming', ['left', 'right'])
 @pytest.mark.parametrize('rectangular', [False, True])
 def test_dense_complex_nonorthogonal_reference(incoming, rectangular):
     c, H, S, SL, SR, G, li, ri = _model(rectangular=rectangular)
@@ -366,10 +400,15 @@ def test_input_json_runner(tmp_path, outputs, btd, chunk):
             torch.testing.assert_close(record['inverse_orbital_map'], record['orbital_map'].argsort())
             if flag == 'trans_eigchannel':
                 assert record['coefficients'].shape[1] == 1
+                # This chain has one orthogonal orbital per atom.
+                torch.testing.assert_close(record['mulliken_weights'], record['coefficients'].abs().square(),
+                                           atol=1e-12, rtol=1e-10)
                 assert record['basis_order'] == 'original'
                 if not outputs.get('tc'):
                     assert record['orbital_map'].tolist() == [3, 2, 1, 0]
                 assert record['diagnostics']['solve_relative_residual'] < 1e-12
+            else:
+                assert 'mulliken_weights' not in record
     if outputs.get('tc'):
         torch.testing.assert_close(torch.stack([r['T_spectral'] for r in result['trans_eigvals'][k]]), result['T_k'][k])
     assert 'transmission-only recursive' not in (tmp_path / 'run.log').read_text()
@@ -446,6 +485,25 @@ def test_cnt55_periodic_pi_model(nblocks, energy):
     torch.testing.assert_close(result['tau_all'][:2], torch.ones(2, dtype=torch.float64), atol=2e-6, rtol=0)
     assert abs(result['T_spectral'] - 2) < 4e-6
     assert result['coefficients'].shape == (len(atoms), 2)
+    assert result['mulliken_weights'].shape == (len(atoms), 2)
+
+
+def test_cnt_mulliken_plot_and_csv(tmp_path):
+    import numpy as np
+    from examples.transmission_eigenchannels.plot_mulliken import plot_mulliken
+    from examples.transmission_eigenchannels.run_cnt55 import cnt_model
+
+    atoms = cnt_model()[0]
+    weights = torch.linspace(-.1, .5, len(atoms) * 2, dtype=torch.float64).reshape(-1, 2)
+    channels = dict(mulliken_weights=weights, selected_indices=torch.tensor([1, 0]),
+                    tau_selected=torch.tensor([.5, 1.]), energy=0., incoming='left')
+    plot_mulliken(tmp_path, atoms, channels)
+    assert (tmp_path / 'mulliken_weights.png').stat().st_size > 0
+    csv = tmp_path / 'mulliken_weights.csv'
+    assert csv.read_text().splitlines()[0].endswith('channel_2,channel_1,sum')
+    data = np.loadtxt(csv, delimiter=',', skiprows=1)
+    expected = np.column_stack((np.arange(len(atoms)), atoms.positions, weights, weights.sum(1)))
+    np.testing.assert_allclose(data, expected, rtol=1e-13, atol=1e-15)
 
 
 def test_no_dense_device_allocation_for_block_transport():
@@ -461,7 +519,7 @@ def test_no_dense_device_allocation_for_block_transport():
             return result
     with NoDeviceSquare():
         transmission_eigenvalues(c)
-        result = transmission_eigenchannels(c, n_channels=1)
+        result = transmission_eigenchannels(replace(c, atom_norbs=[3, 4, 2]), n_channels=1)
     assert torch.cat(result['coefficients']).shape == (9, 1)
 
 
@@ -478,6 +536,7 @@ def test_standalone_context_missing_mapping_is_unknown(kwargs):
     assert values['orbital_map'] is values['inverse_orbital_map'] is None
     channels = transmission_eigenchannels(c, return_format='blocks')
     assert channels['basis_order'] == 'blocks'
+    assert channels['mulliken_weights'] is None
     with pytest.raises(ValueError, match='unknown'):
         transmission_eigenchannels(c, return_format='original')
     with pytest.raises(ValueError, match='explicit orbital_map'):

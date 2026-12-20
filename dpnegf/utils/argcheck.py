@@ -43,7 +43,8 @@ def tbtrans_negf():
     doc_scf_options = "SCF mixing options (only used when `scf` is true)."
     doc_stru_options = "Structure partition and k-mesh options: device region, left/right leads, PBC, k-mesh."
     doc_poisson_options = "Poisson solver options (only used when `scf` is true)."
-    doc_sgf_solver = "Surface Green's function solver. 'Sancho-Rubio' (default) or 'Lopez-Sancho'."
+    doc_sgf_solver = ("Self-energy solver: 'Sancho-Rubio' (default), 'Lopez-Sancho', "
+                      "'GEP', or 'Boundary-Schur'.")
     doc_espacing = "Energy grid spacing in `unit`. Required."
     doc_emin = "Lower bound of the energy grid in `unit`. Required."
     doc_emax = "Upper bound of the energy grid in `unit`. Required."
@@ -194,7 +195,8 @@ def negf():
     doc_eta_lead = "Small imaginary broadening added to the lead energy. Default: 1e-5."
     doc_eta_device = "Small imaginary broadening added to the device energy. Default: 0."
 
-    doc_self_energy_options = ("Self-energy stage options: SGF solver, numba JIT, "
+    doc_self_energy_options = ("Self-energy stage options: SGF solver (including the "
+                               "contact-projected Boundary-Schur method), numba JIT, "
                                "on-disk cache, and CPU parallelism (joblib workers, "
                                "BLAS threads, ek batching).")
     doc_rgf_options = ("Recursive Green's function stage options: compute device "
@@ -295,7 +297,9 @@ def output_options():
                       "automatically enabled for this output. Each energy's coefficients are transferred to CPU "
                       "and saved separately under trans_eigchannel/kXXXXXX/eXXXXXXXX.pth before proceeding; "
                       "negf.out.pth contains file indices. Each channel record also includes the full "
-                      "eigenvalue spectrum. Selection and layout follow trans_eigs_options. Default: False.")),
+                      "eigenvalue spectrum and signed mulliken_weights [device atoms, selected channels] "
+                      "in original atom order (None for unknown mappings). Selection and coefficient "
+                      "layout follow trans_eigs_options. Default: False.")),
         Argument("conductance", bool, optional=True, default=False, 
                  doc="Write zero-bias non-SCF conductance; requires unit=eV and ele_T>0."),
         Argument("density", bool, optional=True, default=False, doc="Write electron density."),
@@ -353,8 +357,10 @@ def self_energy_parallel_options():
 
 
 def self_energy_options():
-    doc_solver = ("Surface Green's function solver. 'Sancho-Rubio' (default) or "
-                  "'Lopez-Sancho'.")
+    doc_solver = ("Self-energy solver: 'Sancho-Rubio' (default), 'Lopez-Sancho', "
+                  "'GEP', or 'Boundary-Schur'. The first three return the full "
+                  "principal-layer surface Green's function; Boundary-Schur "
+                  "computes a contact-projected self-energy with Sancho fallback.")
     doc_numba_jit = ("Whether to JIT-compile the surface Green's function core with "
                      "numba. None (default) uses numba when available.")
     doc_info_display = ("Whether to log per-(k, E) self-energy solver info. Verbose; "
@@ -659,8 +665,8 @@ def doped():
     ]
 
 def run_options():
-    doc_task = "Which transport task to run and its detailed options. See `task_options` below."
-    doc_structure = "Path to the structure file (xyz/vasp/etc.). Overrides the CLI `--structure` flag when set."
+    doc_task = "Which electronic-structure or transport task to run and its detailed options. See `task_options` below."
+    doc_structure = "Path to the structure file (xyz/vasp/etc.). The CLI `--structure` flag takes precedence when provided."
     doc_gui = "Whether to launch the GUI. Default: False."
     doc_device = ("The torch device for model construction, Hamiltonian initialization and "
                   "lead electronic structure. Choose 'cpu' or 'cuda[:int]'. "
@@ -694,9 +700,12 @@ def normalize_run(data):
 
     if data.get("task_options", {}).get("task") == "negf":
         from dpnegf.utils.parrallel import validate_rgf_options
+        from dpnegf.negf.surface_green import validate_self_energy_method
 
         validate_energy_options(data["task_options"])
         task = data["task_options"]
+        self_energy_options = task.get("self_energy_options") or {}
+        validate_self_energy_method(self_energy_options.get("solver", "Sancho-Rubio"))
         rgf_options = task["rgf_options"]
         validated_rgf = validate_rgf_options(rgf_options, scf=task["scf"])
         if validated_rgf["cpu_workers"] > 1 and rgf_options.get("e_batch_size") is None:
@@ -716,7 +725,197 @@ def normalize_run(data):
             task["direct_btd_max_mib"] is not None
             and task["direct_btd_max_mib"] <= 0):
             raise ValueError("direct_btd_max_mib must be positive.")
+    elif data.get("task_options", {}).get("task") == "cal_bandgap":
+        validate_cal_bandgap_options(data)
     return data
+
+
+def validate_cal_bandgap_options(data):
+    """Validate cross-field constraints for the standalone band-gap task."""
+    import math
+
+    from dpnegf.band.solver_utils import normalize_solver_options
+
+    dtype = data.get("dtype")
+    if dtype is not None and dtype != "float32":
+        raise ValueError(
+            "cal_bandgap supports float32 inference only; DeePTB checkpoints are trained in float32."
+        )
+    task = data["task_options"]
+    defaults = {
+        "structure_options": {"mode": "auto", "pbc": None, "periodic_length": None},
+        "occupation_options": {"nel_atom": None, "charge": 0.0},
+        "solver_options": {
+            "method": "auto", "backend": "superlu", "dense_limit": 1000,
+            "edge_tol": 1e-5, "energy_bounds": [-10.0, 10.0], "energy_shift": None,
+        },
+        "k_options": {"initial_nk": 9, "min_nk": 17, "max_nk": 65, "gap_tol": 0.01, "local_refine": False},
+        "output_options": {
+            "bands_per_side": 4, "all_bands": False, "plot": True,
+            "plot_nk": 0, "plot_window": None, "effective_mass": False, "wavefunction": False,
+        },
+        "wavefunction_options": {
+            "kpoints": ["VBM", "CBM"], "bands": ["VB", "CB"], "solver": "auto",
+            "projection": "mulliken", "degeneracy_tol": 1e-5, "plot_degenerate_sum": True,
+            "save_coefficients": True, "plot": True, "plot_types": ["atomic", "axial"],
+        },
+        "effective_mass_options": {
+            "relative_tol": 0.05, "absolute_tol": 0.01, "position_tol": 1e-5,
+            "initial_half_width": None, "max_refinements": 4,
+            "sampling_strategy": "adaptive",
+        },
+        "cache_options": {
+            "use_saved": True, "save": True, "path": None,
+            "legacy_path": None, "mode": "normal",
+            "reuse_spectra": True, "verify_band_edges": True,
+        },
+    }
+    for group_name, fields in defaults.items():
+        group = task.setdefault(group_name, {})
+        for key, value in fields.items():
+            group.setdefault(key, value)
+    task["solver_options"] = normalize_solver_options(task["solver_options"])
+    structure = task["structure_options"]
+    occupation = task["occupation_options"]
+    solver = task["solver_options"]
+    k_options = task["k_options"]
+    output = task["output_options"]
+    effective_mass = task["effective_mass_options"]
+    cache = task["cache_options"]
+    if cache["mode"] not in ("normal", "effective_mass_only", "wavefunction_only"):
+        raise ValueError("cache_options.mode must be normal, effective_mass_only or wavefunction_only.")
+    if cache["mode"] == "wavefunction_only":
+        if not cache["legacy_path"]:
+            raise ValueError("cache_options.legacy_path is required in wavefunction_only mode.")
+        if not cache["use_saved"]:
+            raise ValueError("wavefunction_only requires cache_options.use_saved=true.")
+        if output["effective_mass"]:
+            raise ValueError("wavefunction_only cannot compute effective mass.")
+        output["wavefunction"] = True
+    if cache["mode"] == "effective_mass_only":
+        if output["wavefunction"]:
+            raise ValueError("Wavefunctions require normal or wavefunction_only cache mode.")
+        if not cache["legacy_path"]:
+            raise ValueError("cache_options.legacy_path is required in effective_mass_only mode.")
+        if not output["effective_mass"]:
+            raise ValueError("effective_mass_only mode requires output_options.effective_mass=true.")
+
+    if structure["mode"] not in ("auto", "finite", "periodic"):
+        raise ValueError("cal_bandgap.structure_options.mode must be auto, finite, or periodic.")
+    task_pbc = structure["pbc"]
+    if task_pbc is not None:
+        if (
+            not isinstance(task_pbc, list)
+            or len(task_pbc) != 3
+            or any(not isinstance(value, bool) for value in task_pbc)
+        ):
+            raise ValueError("cal_bandgap.structure_options.pbc must be null or a list of three booleans.")
+        if sum(task_pbc) > 1:
+            raise ValueError(
+                "cal_bandgap currently supports only one-dimensional periodic boundary conditions; "
+                "multi-axis structure_options.pbc will be implemented in a future release."
+            )
+        if structure["mode"] == "finite" and any(task_pbc):
+            raise ValueError("mode='finite' conflicts with structure_options.pbc selecting a periodic axis.")
+    length = structure["periodic_length"]
+    if length is not None and (not math.isfinite(length) or length <= 0):
+        raise ValueError("cal_bandgap.structure_options.periodic_length must be finite and positive.")
+
+    pbc = data.get("pbc")
+    if pbc is not None:
+        if isinstance(pbc, bool):
+            effective_pbc = [pbc] * 3
+        elif isinstance(pbc, list) and len(pbc) == 3 and all(isinstance(x, bool) for x in pbc):
+            effective_pbc = pbc
+        else:
+            raise ValueError("Top-level pbc must be a bool or a list of three booleans.")
+        periodic_axes = [i for i, value in enumerate(effective_pbc) if value]
+        if len(periodic_axes) > 1:
+            raise ValueError(
+                "cal_bandgap currently supports only one-dimensional periodic boundary conditions; "
+                "multi-axis pbc will be implemented in a future release."
+            )
+        if structure["mode"] == "finite" and periodic_axes:
+            raise ValueError("mode='finite' conflicts with periodic top-level pbc.")
+        if (
+            structure["mode"] == "periodic"
+            and periodic_axes
+            and task_pbc is not None
+            and periodic_axes != [i for i, value in enumerate(task_pbc) if value]
+        ):
+            raise ValueError("mode='periodic' requires top-level pbc and structure_options.pbc to select the same axis.")
+    if structure["mode"] == "finite" and length is not None:
+        raise ValueError("periodic_length cannot be set with mode='finite'.")
+
+    charge = occupation["charge"]
+    if not math.isfinite(charge):
+        raise ValueError("cal_bandgap.occupation_options.charge must be finite.")
+    nel_atom = occupation["nel_atom"]
+    if nel_atom is not None:
+        if not nel_atom:
+            raise ValueError("cal_bandgap.occupation_options.nel_atom cannot be empty.")
+        if any(not isinstance(value, (int, float)) or isinstance(value, bool)
+               or not math.isfinite(value) or value < 0 for value in nel_atom.values()):
+            raise ValueError("nel_atom values must be finite, nonnegative electron counts.")
+
+    if solver["method"] not in ("auto", "dense", "inertia", "shift-invert"):
+        raise ValueError("solver_options.method must be auto, dense, inertia, or shift-invert.")
+    if solver["backend"] not in ("superlu", "zhetrf"):
+        raise ValueError("solver_options.backend must be 'superlu' or 'zhetrf'.")
+    if solver["dense_limit"] < 1:
+        raise ValueError("solver_options.dense_limit must be positive.")
+    edge_tol = solver["edge_tol"]
+    if not math.isfinite(edge_tol) or edge_tol <= 0:
+        raise ValueError("solver_options.edge_tol must be finite and positive.")
+    bounds = solver["energy_bounds"]
+    if len(bounds) != 2 or any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in bounds) or bounds[0] >= bounds[1]:
+        raise ValueError("solver_options.energy_bounds must be two finite, increasing energies.")
+    shift = solver["energy_shift"]
+    if shift is not None and not math.isfinite(shift):
+        raise ValueError("solver_options.energy_shift must be finite when provided.")
+
+    if k_options["initial_nk"] < 3:
+        raise ValueError("k_options.initial_nk must be at least 3.")
+    if k_options["min_nk"] < k_options["initial_nk"]:
+        raise ValueError("k_options.min_nk must be at least initial_nk.")
+    if k_options["max_nk"] < k_options["min_nk"]:
+        raise ValueError("k_options.max_nk must be at least min_nk.")
+    gap_tol = k_options["gap_tol"]
+    if not math.isfinite(gap_tol) or gap_tol <= 2 * edge_tol:
+        raise ValueError("k_options.gap_tol must be finite and greater than twice solver_options.edge_tol.")
+
+    from dpnegf.band.wavefunction import validate_wavefunction_options
+
+    validate_wavefunction_options(task["wavefunction_options"])
+    if output["bands_per_side"] < 1:
+        raise ValueError("output_options.bands_per_side must be positive.")
+    if output["all_bands"] and solver["method"] not in ("auto", "dense"):
+        raise ValueError("output_options.all_bands requires method='dense' or 'auto'.")
+    if output["plot_nk"] not in (0,) and output["plot_nk"] < 2:
+        raise ValueError("output_options.plot_nk must be 0 or at least 2.")
+    plot_window = output["plot_window"]
+    if plot_window is not None and (
+        len(plot_window) != 2
+        or any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in plot_window)
+        or plot_window[0] >= plot_window[1]
+    ):
+        raise ValueError("output_options.plot_window must be null or two finite, increasing energies.")
+
+    for key in ("relative_tol", "absolute_tol", "position_tol"):
+        value = effective_mass[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"effective_mass_options.{key} must be finite and positive.")
+    if effective_mass["sampling_strategy"] not in ("nested", "adaptive", "five_point"):
+        raise ValueError("effective_mass_options.sampling_strategy must be 'nested', 'adaptive', or 'five_point'.")
+    half_width = effective_mass["initial_half_width"]
+    if half_width is not None and (
+        isinstance(half_width, bool) or not isinstance(half_width, (int, float))
+        or not math.isfinite(half_width) or not 0 < half_width <= 0.5
+    ):
+        raise ValueError("effective_mass_options.initial_half_width must be null or in (0, 0.5].")
+    if not isinstance(effective_mass["max_refinements"], int) or isinstance(effective_mass["max_refinements"], bool) \
+            or effective_mass["max_refinements"] < 2:
+        raise ValueError("effective_mass_options.max_refinements must be an integer of at least 2.")
 
 
 # (flat legacy key)  -> tuple describing where it now lives inside task_options.
@@ -808,12 +1007,136 @@ def task_options():
     doc_task = '''The string define the task to conduct:
                     - `negf`: for non-equilibrium green function calculation.
                     - `tbtrans_negf`: for non-equilibrium green function calculation with tbtrans.
+                    - `cal_bandgap`: for finite HOMO-LUMO or one-dimensional periodic band-gap calculation.
                 '''
 
     return Variant("task", [
             Argument("negf", dict, negf()),
             Argument("tbtrans_negf", dict, tbtrans_negf()),
+            Argument("cal_bandgap", dict, cal_bandgap()),
         ],optional=False, doc=doc_task)
+
+
+def cal_bandgap():
+    """Options for the standalone electronic band-gap task."""
+    return [
+        Argument("structure_options", dict, optional=True, default={}, sub_fields=[
+            Argument("mode", str, optional=True, default="auto",
+                     doc="Structure mode: auto, finite, or one-dimensional periodic."),
+            Argument("pbc", [list, None], optional=True, default=None,
+                     doc="Periodic boundary flags [x, y, z] selecting the periodic axis (at most one True; multi-axis PBC is not supported yet)."),
+            Argument("periodic_length", [float, int, None], optional=True, default=None,
+                     doc="Optional replacement length in Angstrom for the periodic cell vector; coordinates are unchanged."),
+        ]),
+        Argument("occupation_options", dict, optional=True, default={}, sub_fields=[
+            Argument("nel_atom", [dict, None], optional=True, default=None,
+                     doc="Valence electron count per element. Defaults to the DPNEGF valence table."),
+            Argument("charge", [float, int], optional=True, default=0.0,
+                     doc="Positive charge removes electrons from the neutral structure."),
+        ]),
+        Argument("solver_options", dict, optional=True, default={}, sub_fields=[
+            Argument("method", str, optional=True, default="auto",
+                     doc="Spectrum solver: auto, dense, inertia, or shift-invert."),
+            Argument("backend", str, optional=True, default="superlu",
+                     doc=("Inertia-counting backend. Supported values are 'superlu' and 'zhetrf'. "
+                          "'zhetrf' uses dense complex Hermitian Bunch-Kaufman factorization "
+                          "subject to memory and dimension limits.")),
+            Argument("dense_limit", int, optional=True, default=1000,
+                     doc="Largest orbital dimension automatically sent to the dense solver."),
+            Argument("edge_tol", [float, int], optional=True, default=1e-5,
+                     doc="Energy bisection interval width in eV for inertia solving."),
+            Argument("energy_bounds", list, optional=True, default=[-10.0, 10.0],
+                     doc="Initial energy interval in eV for inertia solving; it expands when needed."),
+            Argument("energy_shift", [float, int, None], optional=True, default=None,
+                     doc="Optional shift-invert energy hint in eV."),
+            Argument("zhetrf_max_n", int, optional=True, default=3000,
+                     doc="Maximum matrix dimension allowed for the dense Hermitian ZHETRF inertia backend."),
+            Argument("zhetrf_max_workspace_mib", int, optional=True, default=512,
+                     doc="Estimated temporary memory budget in MiB for ZHETRF inertia factorization."),
+            Argument("shift_hint_policy", str, optional=True, default="midgap",
+                     doc="Warm-start shift selection policy: midgap or gap_window."),
+            Argument("bloch_assembly", str, optional=True, default="direct",
+                     doc="Sparse Bloch matrix assembly strategy: direct or grouped."),
+        ]),
+        Argument("k_options", dict, optional=True, default={}, sub_fields=[
+            Argument("initial_nk", int, optional=True, default=9,
+                     doc="Initial nested one-dimensional half-BZ grid size (at least 3)."),
+            Argument("min_nk", int, optional=True, default=17,
+                     doc="Convergence is only accepted on grids of at least this size, avoiding premature convergence on coarse grids."),
+            Argument("max_nk", int, optional=True, default=65,
+                     doc="Maximum nested grid size."),
+            Argument("gap_tol", [float, int], optional=True, default=0.01,
+                     doc="Requested adjacent-grid band-edge stability in eV."),
+            Argument("local_refine", bool, optional=True, default=False,
+                     doc="Refine sampled local VBM and CBM extrema using additional real k-point evaluations."),
+        ]),
+        Argument("output_options", dict, optional=True, default={}, sub_fields=[
+            Argument("bands_per_side", int, optional=True, default=4,
+                     doc="Number of ordered bands to retain on each side of the occupation edge."),
+            Argument("all_bands", bool, optional=True, default=False,
+                     doc="Retain the complete spectrum. Only available with the dense solver."),
+            Argument("plot", bool, optional=True, default=True,
+                     doc="Write band-edge and band-structure plots when an output directory is available."),
+            Argument("plot_nk", int, optional=True, default=0,
+                     doc="Additional evenly spaced k points to evaluate for plotting (0 disables them)."),
+            Argument("plot_window", [list, None], optional=True, default=None,
+                     doc="Optional [minimum, maximum] energy window in eV relative to the plotted reference."),
+            Argument("effective_mass", bool, optional=True, default=False,
+                     doc="Compute directional electron and hole effective masses after bandgap convergence."),
+            Argument("wavefunction", bool, optional=True, default=False,
+                     doc="Compute selected eigenstates and atom-resolved Mulliken weights."),
+        ]),
+        Argument("wavefunction_options", dict, optional=True, default={}, sub_fields=[
+            Argument("kpoints", list, optional=True, default=["VBM", "CBM"],
+                     doc="Fractional triples or VBM, CBM, GAMMA, ZONE_BOUNDARY."),
+            Argument("bands", list, optional=True, default=["VB", "CB"],
+                     doc="One-based band indices or edge-relative labels such as VB-1 and CB+1."),
+            Argument("solver", str, optional=True, default="auto",
+                     doc="Wavefunction solver: auto, dense or shift-invert."),
+            Argument("projection", str, optional=True, default="mulliken",
+                     doc="Atom-resolved projection, currently mulliken."),
+            Argument("degeneracy_tol", [float, int], optional=True, default=1e-5,
+                     doc="Maximum adjacent energy spacing in eV within a degenerate group."),
+            Argument("plot_degenerate_sum", bool, optional=True, default=True,
+                     doc="Include summed weights for complete degenerate groups."),
+            Argument("save_coefficients", bool, optional=True, default=True,
+                     doc="Include complex eigenvectors in eigenstates.npz."),
+            Argument("plot", bool, optional=True, default=True,
+                     doc="Render wavefunction plots independently of the band plot switch."),
+            Argument("plot_types", list, optional=True, default=["atomic", "axial"],
+                     doc="Plot atomic weights and/or layer sums along the periodic axis."),
+        ]),
+        Argument("effective_mass_options", dict, optional=True, default={}, sub_fields=[
+            Argument("relative_tol", [float, int], optional=True, default=0.05,
+                     doc="Relative tolerance for adjacent local-grid and fitting-window effective masses."),
+            Argument("absolute_tol", [float, int], optional=True, default=0.01,
+                     doc="Absolute effective-mass tolerance in units of the free-electron mass."),
+            Argument("position_tol", [float, int], optional=True, default=1e-5,
+                     doc="Fractional axial tolerance for band-edge refinement and five-point stationary-position validation."),
+            Argument("initial_half_width", [float, int, None], optional=True, default=None,
+                     doc="Initial fractional local half-width (an upper bound for five_point); null selects it from the converged k grid."),
+            Argument("max_refinements", int, optional=True, default=4,
+                     doc="Maximum refinement level: density per nested window, or same-center halvings after the initial five-point template (at least 2)."),
+            Argument("sampling_strategy", str, optional=True, default="adaptive",
+                     doc="Local sampling algorithm: nested uses 5/9/17 grids; adaptive reuses nonuniform samples; five_point uses Richardson-extrapolated five-point derivatives, stationary-edge validation, and same-center step halving."),
+        ]),
+        Argument("cache_options", dict, optional=True, default={}, sub_fields=[
+            Argument("use_saved", bool, optional=True, default=True,
+                     doc="Load a matching real-space H/S block cache when available."),
+            Argument("save", bool, optional=True, default=True,
+                     doc="Save inferred real-space H/S blocks for reuse."),
+            Argument("path", [str, None], optional=True, default=None,
+                     doc="Optional cache file path. By default the cache is stored under results_path."),
+            Argument("legacy_path", [str, None], optional=True, default=None,
+                     doc="Previous cal_bandgap output or results directory for independent recovery."),
+            Argument("mode", str, optional=True, default="normal",
+                     doc="Use normal, effective_mass_only or wavefunction_only. Recovery skips the global gap search."),
+            Argument("reuse_spectra", bool, optional=True, default=True,
+                     doc="Migrate legacy per-k spectra after validating their identities against solver_options and bands.npz."),
+            Argument("verify_band_edges", bool, optional=True, default=True,
+                     doc="Verify legacy VBM/CBM positions with fresh real spectra before effective-mass recovery."),
+        ]),
+    ]
 
 
 def AtomicData_options_sub():
