@@ -750,7 +750,12 @@ def validate_cal_bandgap_options(data):
         "k_options": {"initial_nk": 9, "min_nk": 17, "max_nk": 65, "gap_tol": 0.01, "local_refine": False},
         "output_options": {
             "bands_per_side": 4, "all_bands": False, "plot": True,
-            "plot_nk": 0, "plot_window": None, "effective_mass": False,
+            "plot_nk": 0, "plot_window": None, "effective_mass": False, "wavefunction": False,
+        },
+        "wavefunction_options": {
+            "kpoints": ["VBM", "CBM"], "bands": ["VB", "CB"], "solver": "auto",
+            "projection": "mulliken", "degeneracy_tol": 1e-5, "plot_degenerate_sum": True,
+            "save_coefficients": True, "plot": True, "plot_types": ["atomic", "axial"],
         },
         "effective_mass_options": {
             "relative_tol": 0.05, "absolute_tol": 0.01, "position_tol": 1e-5,
@@ -775,9 +780,19 @@ def validate_cal_bandgap_options(data):
     output = task["output_options"]
     effective_mass = task["effective_mass_options"]
     cache = task["cache_options"]
-    if cache["mode"] not in ("normal", "effective_mass_only"):
-        raise ValueError("cache_options.mode must be 'normal' or 'effective_mass_only'.")
+    if cache["mode"] not in ("normal", "effective_mass_only", "wavefunction_only"):
+        raise ValueError("cache_options.mode must be normal, effective_mass_only or wavefunction_only.")
+    if cache["mode"] == "wavefunction_only":
+        if not cache["legacy_path"]:
+            raise ValueError("cache_options.legacy_path is required in wavefunction_only mode.")
+        if not cache["use_saved"]:
+            raise ValueError("wavefunction_only requires cache_options.use_saved=true.")
+        if output["effective_mass"]:
+            raise ValueError("wavefunction_only cannot compute effective mass.")
+        output["wavefunction"] = True
     if cache["mode"] == "effective_mass_only":
+        if output["wavefunction"]:
+            raise ValueError("Wavefunctions require normal or wavefunction_only cache mode.")
         if not cache["legacy_path"]:
             raise ValueError("cache_options.legacy_path is required in effective_mass_only mode.")
         if not output["effective_mass"]:
@@ -867,6 +882,9 @@ def validate_cal_bandgap_options(data):
     if not math.isfinite(gap_tol) or gap_tol <= 2 * edge_tol:
         raise ValueError("k_options.gap_tol must be finite and greater than twice solver_options.edge_tol.")
 
+    from dpnegf.band.wavefunction import validate_wavefunction_options
+
+    validate_wavefunction_options(task["wavefunction_options"])
     if output["bands_per_side"] < 1:
         raise ValueError("output_options.bands_per_side must be positive.")
     if output["all_bands"] and solver["method"] not in ("auto", "dense"):
@@ -1063,6 +1081,28 @@ def cal_bandgap():
                      doc="Optional [minimum, maximum] energy window in eV relative to the plotted reference."),
             Argument("effective_mass", bool, optional=True, default=False,
                      doc="Compute directional electron and hole effective masses after bandgap convergence."),
+            Argument("wavefunction", bool, optional=True, default=False,
+                     doc="Compute selected eigenstates and atom-resolved Mulliken weights."),
+        ]),
+        Argument("wavefunction_options", dict, optional=True, default={}, sub_fields=[
+            Argument("kpoints", list, optional=True, default=["VBM", "CBM"],
+                     doc="Fractional triples or VBM, CBM, GAMMA, ZONE_BOUNDARY."),
+            Argument("bands", list, optional=True, default=["VB", "CB"],
+                     doc="One-based band indices or edge-relative labels such as VB-1 and CB+1."),
+            Argument("solver", str, optional=True, default="auto",
+                     doc="Wavefunction solver: auto, dense or shift-invert."),
+            Argument("projection", str, optional=True, default="mulliken",
+                     doc="Atom-resolved projection, currently mulliken."),
+            Argument("degeneracy_tol", [float, int], optional=True, default=1e-5,
+                     doc="Maximum adjacent energy spacing in eV within a degenerate group."),
+            Argument("plot_degenerate_sum", bool, optional=True, default=True,
+                     doc="Include summed weights for complete degenerate groups."),
+            Argument("save_coefficients", bool, optional=True, default=True,
+                     doc="Include complex eigenvectors in eigenstates.npz."),
+            Argument("plot", bool, optional=True, default=True,
+                     doc="Render wavefunction plots independently of the band plot switch."),
+            Argument("plot_types", list, optional=True, default=["atomic", "axial"],
+                     doc="Plot atomic weights and/or layer sums along the periodic axis."),
         ]),
         Argument("effective_mass_options", dict, optional=True, default={}, sub_fields=[
             Argument("relative_tol", [float, int], optional=True, default=0.05,
@@ -1086,9 +1126,9 @@ def cal_bandgap():
             Argument("path", [str, None], optional=True, default=None,
                      doc="Optional cache file path. By default the cache is stored under results_path."),
             Argument("legacy_path", [str, None], optional=True, default=None,
-                     doc="Legacy cal_bandgap output/results directory used by effective_mass_only recovery."),
+                     doc="Previous cal_bandgap output or results directory for independent recovery."),
             Argument("mode", str, optional=True, default="normal",
-                     doc="Cache mode: normal or effective_mass_only. The latter skips global bandgap search and migrates an explicit legacy result."),
+                     doc="Use normal, effective_mass_only or wavefunction_only. Recovery skips the global gap search."),
             Argument("reuse_spectra", bool, optional=True, default=True,
                      doc="Migrate legacy per-k spectra after validating their identities against solver_options and bands.npz."),
             Argument("verify_band_edges", bool, optional=True, default=True,

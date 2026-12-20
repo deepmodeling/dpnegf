@@ -32,6 +32,18 @@ def run(
         "log_level": log_level,
     }
 
+    input_data = j_loader(INPUT)
+    explicit_atomic_data_options = input_data.get("AtomicData_options")
+    jdata = normalize_run(input_data)
+    task_options = j_must_have(jdata, "task_options")
+    task = task_options["task"]
+    wavefunction_only = task == "cal_bandgap" and task_options["cache_options"]["mode"] == "wavefunction_only"
+    if wavefunction_only and output:
+        # Check before opening the log or replacing the original run_config.json.
+        from dpnegf.band.wavefunction import check_recovery_destination
+
+        check_recovery_destination(task_options["cache_options"]["legacy_path"], Path(output) / "results")
+
     if output:
         Path(output).parent.mkdir(exist_ok=True, parents=True)
         Path(output).mkdir(exist_ok=True, parents=True)
@@ -49,17 +61,10 @@ def run(
 
     set_log_handles(log_level, Path(log_path) if log_path else None)
 
-    input_data = j_loader(INPUT)
-    explicit_atomic_data_options = input_data.get("AtomicData_options")
-    jdata = input_data
-    jdata = normalize_run(jdata)
-
     if output:
         with open(os.path.join(str(output), "run_config.json"), "w") as fp:
             json.dump(jdata, fp, indent=4)
 
-    task_options = j_must_have(jdata, "task_options")
-    task = task_options["task"]
     use_gui = jdata.get("use_gui", False)
     task_options.update({"use_gui": use_gui})
     results_path = run_opt.get("results_path", None)
@@ -71,7 +76,9 @@ def run(
     if jdata.get("dtype", None):
         in_common_options.update({"dtype": jdata["dtype"]})
 
-    if  run_opt['structure'] is None:
+    if wavefunction_only and structure is None:
+        run_opt["structure"] = jdata.get("structure")
+    elif run_opt['structure'] is None:
         log.warning(msg="Warning! structure is not set in run option, read from input config file.")
         structure = j_must_have(jdata, "structure")
         run_opt.update({"structure":structure})

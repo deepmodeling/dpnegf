@@ -376,6 +376,7 @@ class BandGapCacheInspection:
     spectrum_cache_dir: Optional[Path] = None
     messages: list = field(default_factory=list)
     legacy: bool = False
+    structure_source: Optional[dict] = None
 
     def to_dict(self):
         """Return a JSON-compatible inspection report."""
@@ -429,8 +430,11 @@ class BandGapCacheInspector:
             **kwargs,
         )
 
-    def inspect(self):
+    def inspect(self, *, for_wavefunctions=False, hs_cache_path=None):
         """Inspect the current files without running any eigensolver.
+
+        Wavefunctions require H/S even for finite systems and band overlap.
+        They use the new run's solver options and do not require a mass fit.
 
         Returns:
             BandGapCacheInspection: Detected stage, readiness, and restore data.
@@ -453,18 +457,27 @@ class BandGapCacheInspector:
         if state_path.is_file():
             try:
                 state = json.loads(state_path.read_text(encoding="utf-8"))
-                if state.get("schema_version") != _BANDGAP_STATE_VERSION:
+                if not isinstance(state, dict) or state.get("schema_version") != _BANDGAP_STATE_VERSION:
                     return self._report("cache_invalid", messages=["Unsupported bandgap state schema version."])
-                recorded = state.get("result_fingerprint")
-                if recorded and recorded != _sha256_file(gap_path):
-                    return self._report("cache_invalid", messages=["gap.json does not match bandgap_state.json."])
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, ValueError) as exc:
                 return self._report("cache_invalid", messages=[f"Could not read bandgap state: {exc}"])
         legacy = state is None
         try:
-            result = json.loads(gap_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            # Hash the very same bytes that are used for recovery.
+            raw = gap_path.read_bytes()
+            recorded = (state or {}).get("result_fingerprint")
+            if for_wavefunctions and not legacy and not recorded:
+                return self._report("cache_invalid", messages=["Missing result_fingerprint in bandgap_state.json."])
+            if recorded and recorded != hashlib.sha256(raw).hexdigest():
+                return self._report("cache_invalid", messages=["gap.json does not match bandgap_state.json."])
+            result = json.loads(raw)
+            if not isinstance(result, dict) or not isinstance(result.get("cache", {}), dict):
+                raise ValueError("Invalid bandgap result metadata.")
+        except (OSError, ValueError) as exc:
             return self._report("cache_invalid", messages=[f"Could not read gap.json: {exc}"], legacy=legacy)
+
+        if for_wavefunctions and legacy and ("atomic_numbers" in result or "positions_angstrom" in result):
+            return self._report("cache_invalid", messages=["Cached coordinates require bandgap_state.json."])
 
         migration = (result.get("cache") or {}).get("legacy_migration")
         if migration:
@@ -510,7 +523,7 @@ class BandGapCacheInspector:
                     "cache_invalid", bandgap_result=result, legacy=False,
                     messages=["Bandgap state and gap.json disagree about convergence."],
                 )
-        if not converged:
+        if not converged and not for_wavefunctions:
             return self._report(
                 "bandgap_not_converged", bandgap_result=result, legacy=legacy,
                 messages=["Bandgap convergence is required before effective-mass calculation."],
@@ -518,18 +531,22 @@ class BandGapCacheInspector:
 
         applicable = result.get("structure_mode") == "periodic" and result.get("gap_status") == "positive_gap"
         common = {"bandgap_result": result, "legacy": legacy, "messages": messages}
-        if not applicable:
+        if not applicable and not for_wavefunctions:
             messages.append("Bandgap is converged; effective mass is not applicable to this result.")
             return self._report("bandgap_converged", ready=True, **common)
 
         required = ("periodic_axis", "cell_angstrom", "occupied_bands", "band_indices",
                     "vbm_k_fractional", "cbm_k_fractional")
+        if for_wavefunctions:
+            required += ("structure_mode", "pbc", "formula", "n_atoms", "n_orbitals", "gap_status",
+                         "n_electrons", "converged", "kpoints_fractional")
         if any(key not in result for key in required):
+            messages.append("Missing required bandgap metadata in gap.json.")
             return self._report("cache_invalid", **common)
         if not result.get("matrix_identity"):
             messages.append(
                 "The legacy bandgap result does not contain a verifiable matrix identity. "
-                "Rerun cal_bandgap using the trusted H/S cache before restoring effective mass."
+                "Rerun cal_bandgap using the trusted H/S cache before recovery."
             )
             return self._report("cache_invalid", ready=False, **common)
 
@@ -540,14 +557,14 @@ class BandGapCacheInspector:
             config_path = candidate if candidate.is_absolute() else self.results_dir / candidate
         if config_path is None:
             config_path = self.output_dir / "run_config.json"
-        if task_options is None and config_path.is_file():
+        if not for_wavefunctions and task_options is None and config_path.is_file():
             try:
                 config = json.loads(config_path.read_text(encoding="utf-8"))
                 task_options = config.get("task_options")
             except (OSError, json.JSONDecodeError) as exc:
                 return self._report("cache_invalid", messages=[f"Could not read run configuration: {exc}"], **{k: v for k, v in common.items() if k != "messages"})
         common["task_options"] = task_options
-        if not task_options or not task_options.get("solver_options"):
+        if not for_wavefunctions and (not task_options or not task_options.get("solver_options")):
             messages.append("Normalized solver options are required to restore additional k-point spectra.")
             return self._report("bandgap_converged", ready=False, **common)
 
@@ -555,7 +572,12 @@ class BandGapCacheInspector:
         hs_path = Path(hs_value).expanduser() if hs_value else local_hs
         if not hs_path.is_absolute():
             hs_path = self.results_dir / hs_path
-        if not hs_path.is_file() and local_hs.is_file():
+        if hs_cache_path is not None:
+            hs_path = Path(hs_cache_path).expanduser()
+        elif for_wavefunctions and local_hs.is_file() and hs_path.name == local_hs.name:
+            # A copied results tree may still refer to the original absolute path.
+            hs_path = local_hs
+        elif not hs_path.is_file() and local_hs.is_file():
             hs_path = local_hs
             messages.append("Recorded H/S path was unavailable; using the validated local cache instead.")
         if not hs_path.is_file():
@@ -592,7 +614,8 @@ class BandGapCacheInspector:
             "when the evaluation session is created."
         )
         return self._report(
-            "bandgap_converged", ready=True, hs_cache_path=hs_path,
+            "bandgap_converged" if converged else "bandgap_not_converged",
+            ready=True, hs_cache_path=hs_path, structure_source=(state or {}).get("structure"),
             spectrum_cache_dir=spectrum_dir, **common,
         )
 

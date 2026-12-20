@@ -105,8 +105,8 @@ class BandGapCalculator:
 
     def __init__(
         self,
-        structure,
-        checkpoint: str,
+        structure=None,
+        checkpoint: Optional[str] = None,
         device: str = "cpu",
         dtype: Optional[str] = None,
         task_options: Optional[dict] = None,
@@ -119,9 +119,7 @@ class BandGapCalculator:
         if dtype not in (None, "float32"):
             raise ValueError("cal_bandgap supports float32 inference only; DeePTB checkpoints are trained in float32.")
         self.structure = structure
-        if checkpoint is None:
-            raise ValueError("A model checkpoint is required to validate the H/S cache.")
-        self.checkpoint = Path(checkpoint).expanduser()
+        self.checkpoint = Path(checkpoint).expanduser() if checkpoint is not None else None
         self._model = None
         self._hr2hk_data = None
         self._hr2hk_h = None
@@ -148,9 +146,13 @@ class BandGapCalculator:
         self.solver_options = dict(self.task_options.get("solver_options") or {})
         self.k_options = dict(self.task_options.get("k_options") or {})
         self.output_options = dict(self.task_options.get("output_options") or {})
+        self.wavefunction_options = self.task_options["wavefunction_options"]
+        self.wavefunction_states = []
         self.effective_mass_options = dict(self.task_options.get("effective_mass_options") or {})
         self.cache_options = dict(self.task_options.get("cache_options") or {})
         self._set_defaults()
+        if self.checkpoint is None and self.cache_options["mode"] != "wavefunction_only":
+            raise ValueError("A model checkpoint is required to validate the H/S cache.")
 
     def _set_defaults(self):
         self.structure_options.setdefault("mode", "auto")
@@ -692,7 +694,7 @@ class BandGapCalculator:
             finally:
                 self.runtime.stats.solver_seconds += time.perf_counter() - started
 
-        return occupied, ranks, solve
+        return occupied, ranks, solve, matrix_pair
 
     @staticmethod
     def _check_hermitian(matrix, name):
@@ -1158,9 +1160,54 @@ class BandGapCalculator:
             except FileNotFoundError:
                 pass
 
+    def _compute_wavefunctions(self, result, pair):
+        from dpnegf.band.wavefunction import compute_wavefunctions
+        from threadpoolctl import threadpool_limits
+
+        path = self.results_path / "wavefunctions" if self.results_path is not None else None
+        with threadpool_limits(limits=1):
+            result["wavefunction"], self.wavefunction_states = compute_wavefunctions(
+                pair, self._atoms, result, self.wavefunction_options, self.solver_options, path,
+            )
+        return result
+
+    def _compute_wavefunction_only(self):
+        from dpnegf.band.wavefunction import check_recovery_destination, restore_wavefunction_inputs
+
+        inspector = check_recovery_destination(
+            self.cache_options["legacy_path"], self.results_path, self.checkpoint,
+        )
+        result, self._atoms, pair, verified = restore_wavefunction_inputs(
+            inspector, self.structure, self.cache_options, self.solver_options,
+        )
+        axis = result["periodic_axis"]
+        mode = result["structure_mode"]
+        if not verified:
+            # Older ASE runs have no structure file hash. Match the full original input key.
+            cache = result["cache"]
+            key = self._cache_key(self._atoms, mode, axis, cache.get("source_fingerprint"))
+            if key != cache["hs_fingerprint"]:
+                raise ValueError("Cannot verify the original structure against the H/S cache.")
+        if self.structure_options["mode"] not in ("auto", mode):
+            raise ValueError("Structure mode conflicts with the cached bandgap.")
+        for pbc in (self.pbc_override, self.structure_options["pbc"]):
+            if pbc is not None and not np.all(self._atoms.pbc == pbc):
+                raise ValueError("PBC conflicts with the cached bandgap.")
+        length = self.structure_options["periodic_length"]
+        if length is not None and (axis is None or not math.isclose(length, self._atoms.cell.lengths()[axis])):
+            raise ValueError("Periodic length conflicts with the cached bandgap.")
+        if not result["converged"] and any(k in ("VBM", "CBM") for k in self.wavefunction_options["kpoints"]):
+            raise ValueError("Cached band edges are not converged. Specify explicit wavefunction kpoints.")
+        log.info("Restored H/S blocks from %s. Skipping inference and bandgap search.",
+                 result["cache"]["source_results"])
+        return self._compute_wavefunctions(result, pair)
+
     def compute(self):
         """Compute and return a JSON-compatible result dictionary."""
         self._gap_stage_started = time.perf_counter()
+        self.wavefunction_states = []
+        if self.cache_options["mode"] == "wavefunction_only":
+            return self._compute_wavefunction_only()
         if self.cache_options["mode"] == "effective_mass_only":
             return self._compute_legacy_effective_mass()
         try:
@@ -1170,6 +1217,11 @@ class BandGapCalculator:
             log.info("threadpoolctl is not installed; BLAS thread limiting is skipped.")
 
         self._atoms, mode, axis = self._read_structure()
+        if self.output_options["wavefunction"]:
+            from dpnegf.band.wavefunction import resolve_kpoints
+
+            explicit = [k for k in self.wavefunction_options["kpoints"] if k not in ("VBM", "CBM")]
+            resolve_kpoints(explicit, axis, {})
         log.info(
             "cal_bandgap: %s, %d atoms, mode=%s%s.",
             self._atoms.get_chemical_formula(), len(self._atoms), mode,
@@ -1239,9 +1291,13 @@ class BandGapCalculator:
                     )
 
         self._evaluations = {}
-        occupied, ranks, solve = self._make_solver(
+        occupied, ranks, solve, matrix_pair = self._make_solver(
             h_blocks, s_blocks, atom_norbs, model_metadata,
         )
+        if self.output_options["wavefunction"]:
+            from dpnegf.band.wavefunction import resolve_bands
+
+            resolve_bands(self.wavefunction_options["bands"], occupied, matrix_pair.dimension)
         self.runtime.stats.hs_load_seconds += hs_load_seconds
         log.info(
             "cal_bandgap: %d orbitals, %.4g electrons, %d occupied bands; solving bands %d..%d; spectrum solver: %s.",
@@ -1415,6 +1471,8 @@ class BandGapCalculator:
             "periodic_axis": int(axis) if mode == "periodic" else None,
             "formula": self._atoms.get_chemical_formula(),
             "n_atoms": len(self._atoms),
+            "atomic_numbers": self._atoms.numbers.tolist(),
+            "positions_angstrom": self._atoms.positions.tolist(),
             "n_orbitals": int(sum(atom_norbs)),
             "checkpoint": str(self.checkpoint) if self.checkpoint is not None else None,
             "cell_angstrom": np.asarray(self._atoms.cell, dtype=float).tolist(),
@@ -1547,5 +1605,7 @@ class BandGapCalculator:
                             "  %s effective mass = %.6g m0 at k=%s",
                             carrier, item["mass_over_m0"], item["k_fractional"],
                         )
+        if self.output_options["wavefunction"]:
+            return self._compute_wavefunctions(result, matrix_pair)
         return result
 
