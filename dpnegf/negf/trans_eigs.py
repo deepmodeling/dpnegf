@@ -76,6 +76,8 @@ class TransportContext:
     An omitted ``orbital_map`` means unknown ordering; no identity is inferred.
     Original-order coefficients require an explicit permutation (including
     identity). ``orbital_map_known`` may explicitly assert known/unknown status.
+    ``atom_norbs`` gives orbital counts in original device atom order and
+    enables atom-resolved Mulliken weights when reconstructing channels.
     ``gr_left`` may reuse the left-connected Green blocks from full RGF.
     ``g_trans`` is the full first-to-last block G_LR (rows in the first
     block, columns in the last), reusable directly for right incidence.
@@ -100,6 +102,7 @@ class TransportContext:
     gr_left: object = None
     g_trans: object = None
     orbital_map_known: Optional[bool] = None
+    atom_norbs: object = None
 
     def __post_init__(self):
         if not self.hd or len(self.sd) != len(self.hd):
@@ -144,6 +147,8 @@ class TransportContext:
         elif not isinstance(self.orbital_map_known, bool):
             raise ValueError("orbital_map_known must be a boolean or None")
         if not self.orbital_map_known:
+            if self.atom_norbs is not None:
+                raise ValueError("atom_norbs requires a known orbital_map")
             if self.orbital_map is not None:
                 raise ValueError("Unknown orbital mapping cannot specify a permutation")
             return
@@ -153,6 +158,11 @@ class TransportContext:
         if self.orbital_map.shape != (n,) or not torch.equal(
                 self.orbital_map.sort().values, torch.arange(n, device=self.hd[0].device)):
             raise ValueError("orbital_map must permute all original device orbitals")
+        if self.atom_norbs is not None:
+            counts = _index_tensor(self.atom_norbs, self.hd[0].device, "atom_norbs")
+            if counts.ndim != 1 or (counts <= 0).any() or counts.sum() != n:
+                raise ValueError("atom_norbs must give positive counts covering all device orbitals")
+            self.atom_norbs = counts
 
     @staticmethod
     def _indices(se, block, indices, right):
@@ -266,6 +276,30 @@ class _ContactSolver:
         return responses if blocks else responses[0][self.out_idx]
 
 
+def _mulliken_weights(context, coeff):
+    """Sum Re[C* (S C)] by original atom, keeping the incoming flux scale."""
+    counts = context.atom_norbs
+    atoms = torch.repeat_interleave(
+        torch.arange(len(counts), device=counts.device), counts,
+        output_size=len(context.orbital_map),
+    )
+    block_atoms = atoms[context.orbital_map]
+    weights = coeff[0].real.new_zeros((len(counts), coeff[0].shape[1]))
+    offset = 0
+    for i, ci in enumerate(coeff):
+        sc = context.sd[i] @ ci
+        if i:
+            sc = sc + context.sl[i - 1] @ coeff[i - 1]
+        if i + 1 < len(coeff):
+            sc = sc + context.su[i] @ coeff[i + 1]
+        # Interference can give negative populations even for positive definite S.
+        weights.index_add_(0, block_atoms[offset:offset + len(ci)], (ci.conj() * sc).real)
+        offset += len(ci)
+    if not torch.isfinite(weights).all():
+        raise ValueError("Non-finite Mulliken weights")
+    return weights
+
+
 def _compute(context, *, incoming="left", channels=False, channel_indices=None,
              n_channels=None, return_format="blocks", **factor_options):
     if incoming not in ("left", "right"):
@@ -371,6 +405,7 @@ def _compute(context, *, incoming="left", channels=False, channel_indices=None,
         residual_sq += residual.abs().square().sum()
     denominator = matrix_sq.sqrt() * sum(x.abs().square().sum() for x in coeff).sqrt() + torch.linalg.matrix_norm(source)
     diagnostics["solve_relative_residual"] = residual_sq.sqrt() / denominator.clamp_min(torch.finfo(tau.dtype).tiny)
+    result["mulliken_weights"] = _mulliken_weights(c, coeff) if c.atom_norbs is not None else None
     if return_format == "original":
         coeff = torch.cat(coeff)[torch.argsort(c.orbital_map)]
         result["basis_order"] = "original"
@@ -386,7 +421,12 @@ def transmission_eigenvalues(context, *, incoming="left", **factor_options):
 
 def transmission_eigenchannels(context, *, incoming="left", channel_indices=None,
                               n_channels=None, return_format="blocks", **factor_options):
-    """Reconstruct selected spectral-normalized complex LCAO coefficient columns."""
+    """Reconstruct spectral-normalized complex LCAO coefficient columns.
+
+    With atom_norbs, mulliken_weights is a signed [device atoms, selected
+    channels] tensor in original atom order for either coefficient layout.
+    Otherwise it is None. Each column sums to Re(C^H S C) for that channel.
+    """
     return _compute(context, incoming=incoming, channels=True,
                     channel_indices=channel_indices, n_channels=n_channels,
                     return_format=return_format, **factor_options)

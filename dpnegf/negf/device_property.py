@@ -499,6 +499,7 @@ class DeviceProperty(object):
                 eta_lead=getattr(self, "_trans_eigs_eta_lead", None),
                 orbital_map=state["orbital_mapping"]["orbital_map"],
                 orbital_map_known=state["orbital_mapping"]["status"] == "known",
+                atom_norbs=state["orbital_mapping"].get("atom_norbs") if channels else None,
                 gr_left=connected,
                 g_trans=self.greenfuncs["g_trans"][i] if batched else self.greenfuncs["g_trans"],
             )
@@ -537,7 +538,7 @@ class DeviceProperty(object):
             result = cpu(result)
             if out_trans_eigvals:
                 values = {key: value for key, value in result.items()
-                          if key not in ("coefficients", "selected_indices", "tau_selected")}
+                          if key not in ("coefficients", "mulliken_weights", "selected_indices", "tau_selected")}
                 out.setdefault("trans_eigvals", {}).setdefault(str(kpoint), []).append(values)
             if out_trans_eigchannel:
                 mapping = result.get("orbital_mapping", {"status": "unknown"})
