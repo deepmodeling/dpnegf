@@ -196,5 +196,8 @@ _date.py
 _version.py
 /.idea/
 
+# Agent
+AGENTS.md
+
 
 
