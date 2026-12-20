@@ -49,7 +49,7 @@
     },
     "cache_options": {
       "mode": "effective_mass_only",
-      "legacy_path": "output_final_normal/results",
+      "legacy_path": "output_optimized/results",
       "use_saved": true,
       "save": true,
       "reuse_spectra": true,

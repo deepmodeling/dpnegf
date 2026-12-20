@@ -1,44 +1,114 @@
-# CNT band-gap example
+# CNT band gap, wavefunctions and effective mass
 
-Band-gap calculation of a (7,0) zigzag carbon nanotube with the `cal_bandgap`
-task: a one-dimensional periodic supercell (168 atoms, 2184 orbitals from the
-DeePTB e3 checkpoint) solved on CPU with the verified shift-invert solver.
+This example uses the complete (7,0) zigzag carbon nanotube supercell.
+The six periods span 25.56 Å along z. Its 168 carbon atoms contribute
+672 electrons, filling 336 bands in a 2184-orbital basis. A normal run uses
+DeePTB on CPU to build the real-space Hamiltonian and overlap (H/S) once
+and reuses them across k points.
 
-The full structure is kept as provided — no unit-cell reduction, no end
-clipping — and the model is evaluated once; all k points reuse the same
-real-space H/S blocks through the two-level cache.
+Activate the environment containing DPNEGF and DeePTB. Run the commands
+below from `examples/CNT_bandgap/`. The structure `cnt7_0_len6.xyz` and
+checkpoint `nnenv.cnt.pth` are included.
 
-## Files
+## Choose a calculation
 
-| file | role |
-| :--- | :--- |
-| `cnt7_0_len6.xyz` | (7,0) CNT, 6 translational periods (168 atoms), seamless z cell 25.56 Å, `pbc="F F T"` |
-| `nnenv.cnt.pth` | DeePTB e3 checkpoint for carbon (~21 MB) used for the H/S inference |
-| `input_superlu.json` | CLI configuration using checked SuperLU inertia counting |
-| `input_zhetrf.json` | The same configuration using LAPACK ZHETRF Hermitian inertia counting |
-| `input_five_point_optimized.json` | ZHETRF with configurable resources, gap-window warm starts, and grouped Bloch assembly |
-| `run_api.py` | the same calculation through the `BandGapCalculator` Python API |
-| `output_cli/` | SuperLU CLI outputs (created by the run) |
-| `output_zhetrf/` | ZHETRF CLI outputs (created by the run) |
-| `output_api/` | API outputs (created by `run_api.py`) |
+| Input | Calculation | Example output |
+|---|---|---|
+| [input_wavefunction.json](input_wavefunction.json) | Find the gap and plot selected eigenstates | `output_wavefunction/` |
+| [input_wavefunction_only.json](input_wavefunction_only.json) | Solve new states using the preceding run's saved H/S | `output_recovered/` |
+| [input_superlu.json](input_superlu.json) | Gap and five-point effective masses with checked SuperLU | `output_cli/` |
+| [input_zhetrf.json](input_zhetrf.json) | Same physical settings with LAPACK ZHETRF | `output_zhetrf/` |
+| [input_five_point_optimized.json](input_five_point_optimized.json) | ZHETRF, gap-window shifts and grouped Bloch assembly | `output_optimized/` |
+| [input_final_migration.json](input_final_migration.json) | Verify inherited edges and compute local effective masses from `output_optimized/` | `output_migrated/` |
+
+[Python API examples](#run-with-the-python-api) use the same JSON files.
+
+## Plot selected wavefunctions
+
+### 1. Compute the band gap and wavefunctions
+
+```bash
+dpnegf run input_wavefunction.json \
+  -i nnenv.cnt.pth -stu cnt7_0_len6.xyz -o output_wavefunction
+```
+
+Check `output_wavefunction/results/gap.json` for the gap (about 0.59813 eV)
+and convergence. Open
+`output_wavefunction/results/wavefunctions/k000/atomic.png` for the band-edge
+states. Both VBM and CBM occur at Γ, so the two selectors share one solution.
+
+| Directory | Fractional k | Requested bands |
+|---|---|---|
+| `k000/` | `[0, 0, 0]` (VBM and CBM) | 335–338 |
+| `k001/` | `[0, 0, 0.173]` | 335–338 |
+
+Edit `task_options.wavefunction_options` in either wavefunction input to
+select different states. For this CNT, change only the z component of a
+fractional k point within [−0.5, 0.5]. The one-based selectors `VB-1`, `VB`,
+`CB` and `CB+1` correspond to 335, 336, 337 and 338. Explicit band numbers
+also work. Extra points leave the gap search grid unchanged. For a normal
+calculation, `output_options.wavefunction` enables this step independently
+of `output_options.effective_mass`.
+
+### 2. Solve other states from the saved matrices
+
+```bash
+dpnegf run input_wavefunction_only.json -o output_recovered
+```
+
+This reads `output_wavefunction/results` and selects `VB`, `CB` and `CB+1`
+at the saved edges and `[0, 0, 0.21]`. It skips model inference, the global
+gap search and effective mass. The new results go to
+`output_recovered/results/wavefunctions/`. Always use a separate destination.
+
+- If your original command used `-o output`, set `cache_options.legacy_path`
+  to `"output/results"`. Relative CLI paths start at the working directory.
+- A normal run with `cache_options.save` enabled also works if it never
+  requested wavefunctions. Keep `gap.json`, `bandgap_state.json` and
+  `hs_blocks.npz` together. Editing `gap.json` invalidates its fingerprint.
+  For older results without stored coordinates, supply the original
+  structure with `-stu cnt7_0_len6.xyz` if it has moved.
+- For an unconverged gap, replace `VBM` and `CBM` with explicit k points.
+  Recovery checks the original occupation and band edges. See the
+  [cache requirements](../../docs/cal_bandgap.md#recover-wavefunctions-from-a-previous-run)
+  for older formats.
+
+### Read the atomic weights
+
+Use `manifest.json` inside each `wavefunctions/` directory to find the actual
+k points, band indices, energies and degenerate groups. The solver includes
+complete groups within `degeneracy_tol` (default 0.00001 eV). At Γ this can
+add band 339 to complete the 338–339 pair. Compare the summed plot for a
+degenerate group because individual eigenvectors can rotate within it.
+
+| File in each k directory | Contents |
+|---|---|
+| `atomic.png` | Atom-resolved Mulliken weights. Marker size shows magnitude and color preserves sign. |
+| `axial.png` | Weights summed by layer along the tube |
+| `atomic_weights.csv` | Zero-based atom index, atomic number, coordinates in Å and a weight column per band |
+| `eigenstates.npz` | Energies, weights, geometry, residuals and optional complex orbital coefficients |
+
+Set `wavefunction_options.plot_types` to `["atomic"]` for just the atom view,
+`plot` to `false` for data only or `save_coefficients` to `false` to omit the
+coefficients. The separate `output_options.plot` switch controls band plots.
+
+Each successful run replaces its complete `wavefunctions/` directory. A
+failed solve or write preserves the previous set. Keep personal files
+elsewhere as unrelated files prevent replacement.
 
 ## Supported systems
 
-`cal_bandgap` is limited to **finite structures** (HOMO–LUMO gap) and
-**one-dimensional periodic structures** (a single periodic axis, as in this
-example). Two- or three-dimensional periodic boundary conditions are rejected
-with an explicit error; arbitrary 2D/3D k-space search is out of scope for
-this first version. Magnetic/SOC models, odd-electron counts and GPU solving
-are  not supported yet. Inference runs on CPU in **float32 only**: DeePTB
-checkpoints are trained in float32, so requesting float64 (or loading a
-float64 checkpoint) raises an explicit error.
+`cal_bandgap` supports **finite structures** (HOMO–LUMO gap) and
+**one-dimensional periodic structures** with a single periodic axis. Use
+a nonmagnetic model without spin–orbit coupling and an even electron count.
+Inference requires a float32 checkpoint and runs on CPU. Finite structures
+allow only Γ and produce the atomic plot alone.
 
 ## Solver input core options
 
-Note: `dpnegf run` parses strict JSON (`json.load`), so the shipped
-`input_superlu.json` and `input_zhetrf.json` **cannot** contain comments. The
-annotated snippets below are for explanation only; field values match the two
-input files except for the documented `backend` switch.
+`dpnegf run` parses strict JSON. Omit comments from input files. The
+annotated settings below match `input_superlu.json` and `input_zhetrf.json`
+except for the documented `backend` switch.
 
 ```jsonc
 "structure_options": {
@@ -151,7 +221,7 @@ convergence path.
 
 ### Five-point finite-difference strategy
 
-The shipped CNT inputs select `"sampling_strategy": "five_point"`, while the
+The effective-mass inputs select `"sampling_strategy": "five_point"`, while the
 library default remains `adaptive`. Five-point sampling replaces the local
 fitting grids with Richardson-extrapolated five-point derivatives; the other
 strategies are unchanged. A five-point configuration is:
@@ -206,12 +276,6 @@ match. A provenance change with identical matrix content permits explicit
 migration; different matrices remain isolated even when their difference is
 below `5e-5`.
 
-## Requirements
-
-The DeePTB e3 checkpoint for carbon is shipped with this example as
-`nnenv.cnt.pth` (about 21 MB). Pass a different path with `-i` / the
-`checkpoint=` argument if you want to use another checkpoint.
-
 ## Run with the CLI
 
 Run the checked SuperLU backend:
@@ -236,7 +300,7 @@ The two input files differ only in `solver_options.backend`; their physical
 parameters, k-grid search, energy tolerances and effective-mass settings are
 identical.
 
-Run the Phase 2 optimized configuration:
+Run the optimized five-point calculation from the example directory.
 
 ```bash
 dpnegf run input_five_point_optimized.json \
@@ -252,49 +316,12 @@ This configuration explicitly selects `"shift_hint_policy": "gap_window"` and
 `gap.json` and `effective_mass/effective_mass.json` report separate real-call
 statistics for the bandgap and effective-mass stages.
 
-For a controlled comparison, `benchmarks/benchmark_cnt_bandgap.py` provides
-this fixed five-point matrix:
-
-| Variant | Inertia backend | Shift hint | Bloch assembly |
-|---|---|---|---|
-| A | SuperLU | midgap | direct |
-| B | ZHETRF | midgap | direct |
-| C | ZHETRF | gap_window | direct |
-| D | ZHETRF | midgap | grouped |
-| E | ZHETRF | gap_window | grouped |
-
-All variants use the same structure, frozen H/S, k grids, tolerances, and
-effective-mass settings. Each run starts with an empty per-k spectrum cache,
-one BLAS thread, and a fresh process:
-
-```bash
-python benchmarks/benchmark_cnt_bandgap.py \
-  --variant E --output benchmark_results/E_1 \
-  --hs-cache /path/to/current/hs_blocks.npz
-```
-
-The full mode exports a bandgap-only snapshot immediately after the gap outputs
-are saved. Mass mode copies that snapshot to a separate working directory and
-rewrites its cache paths before restoration, so the snapshot is never modified:
-
-```bash
-python benchmarks/benchmark_cnt_bandgap.py \
-  --variant E --mode mass --output benchmark_results/mass_E_1 \
-  --bandgap-cache benchmark_results/E_1/gap_snapshot
-```
-
-Each summary records wall and CPU time, stage timings, assembly and inertia
-costs, real backend calls, cache counts, numerical results, and peak RSS.
-
-The first run performs the e3 inference and solves the nested k grids; on this
-structure each sparse solve takes tens of seconds on CPU, so expect a few
-minutes for the bandgap (about 6 minutes for inference plus the 9-point and
-17-point grids). Effective-mass refinement adds real local solves around the
+The first run performs the e3 inference and solves the nested k grids.
+Effective-mass refinement adds real local solves around the
 converged VBM and CBM and therefore increases the runtime. Reruns hit the
 two-level cache in the selected output directory (`results/hs_blocks.npz` plus
-per-k spectra) and
-skip both the model build and already solved k points. If provenance changes
-(for example after a package-version change), the calculator performs one
+per-k spectra) and skip both the model build and already solved k points.
+If provenance changes (for example after a package-version change), the calculator performs one
 current inference and compares every real-space H/S block with an absolute
 tolerance of `5e-5` as a source-consistency diagnostic. This tolerance does not
 authorize spectrum reuse. Legacy spectra migrate only when the actual H/S
@@ -318,35 +345,50 @@ cal_bandgap finished: positive_gap, converged=True.
 
 ## Run with the Python API
 
+[run_api.py](run_api.py) loads the same JSON settings as the CLI and resolves
+paths relative to the script. The two wavefunction commands share the CLI
+output directories, so you can also run the first step with the CLI and the
+second with Python.
+
+```bash
+python run_api.py wavefunction
+python run_api.py wavefunction_only
+```
+
+The script prints the actual band indices, degenerate groups and maximum
+normalization error for each k point. In `eigenstates.npz`, column `j` of
+`atomic_weights` belongs to `band_indices[j]` and sums to one across the
+168 atoms. Individual Mulliken weights can be negative.
+
 ```bash
 python run_api.py
 ```
 
-`run_api.py` points its cache at the CLI output directory, so after a CLI run
-with effective mass enabled it starts from the cached H/S blocks (no model
-construction) and reuses both the 17 global-grid spectra and matching local
-spectra. A legacy gap-only cache still needs the additional local solves.
-Outputs are written under `output_api/results`.
+The default command runs the SuperLU gap and effective-mass example in
+`output_api/results/`. It reuses the cache at `output_cli/results/hs_blocks.npz`
+when present and otherwise creates its own cache in `output_api/results/`.
 
 ## Expected effective-mass results
 
-For the supplied (7,0) CNT example, using the frozen Hamiltonian and overlap
-matrices and the optimized five-point configuration, a representative
-calculation gives approximately:
+The optimized five-point calculation gives the following representative
+results. The first column uses fresh inference with the supplied checkpoint
+and Torch 2.9.1. The second uses the original frozen H/S reference.
 
-| Quantity | Reference value |
-|---|---:|
-| Band gap | 0.59812831 eV |
-| VBM | 0.72094640 eV |
-| CBM | 1.31907471 eV |
-| Electron effective mass | 0.18106 m0 |
-| Hole effective mass | 0.12774 m0 |
+| Quantity | Fresh inference | Frozen H/S reference |
+|---|---:|---:|
+| Band gap | 0.59812907 eV | 0.59812831 eV |
+| VBM | 0.72094585 eV | 0.72094640 eV |
+| CBM | 1.31907493 eV | 1.31907471 eV |
+| Electron effective mass | 0.18106 m0 | 0.18106 m0 |
+| Hole effective mass | 0.12582 m0 | 0.12774 m0 |
 
 Both band edges are located at Gamma. The gap is converged on the 17-point
 grid, with unchanged VBM/CBM between the 9- and 17-point grids.
 
 The two highest valence bands are nearly degenerate. Their separation at Gamma
-is approximately `2.44e-7 eV` for this reference Hamiltonian. The five-point
+is approximately `4.15e-7 eV` in the fresh calculation and `2.44e-7 eV` in
+the frozen reference. The wavefunction plots group both bands under the
+default `degeneracy_tol`. Effective mass uses a separate test. The five-point
 implementation classifies the central band edge as degenerate when the
 adjacent-band separation is less than or equal to the larger of `1e-7 eV` and
 ten times the sum of the two numerical eigenvalue allowances.
@@ -402,18 +444,19 @@ from the last committed local fitting level.
 
 ### Migrate an early cache and compute only effective mass
 
-Historical cache directories containing `gap.json` and `hs_blocks.npz` can be
-migrated explicitly through the existing `cache_options`. `bands.npz` and
-per-k spectra are optional inputs for local recomputation:
+Run the [optimized calculation](#run-with-the-cli) first. Then use the
+shipped migration input to verify the original band edges and evaluate
+effective masses in a new directory.
 
-```json
-"cache_options": {
-  "legacy_path": "/path/to/legacy/output/results",
-  "mode": "effective_mass_only",
-  "reuse_spectra": true,
-  "verify_band_edges": true
-}
+```bash
+dpnegf run input_final_migration.json \
+  -i nnenv.cnt.pth -stu cnt7_0_len6.xyz -o output_migrated
 ```
+
+To use a historical run instead, set `cache_options.legacy_path` to its
+`results/` directory containing `gap.json` and `hs_blocks.npz`. The CLI
+requires the checkpoint and structure in `effective_mass_only` mode.
+`bands.npz` and per-k spectra are optional for local recomputation.
 
 Use a separate output directory. The legacy directory is read-only. This mode
 skips model inference and the global k-grid search, preserves the legacy

@@ -1,0 +1,27 @@
+{
+  "task_options": {
+    "task": "cal_bandgap",
+    "cache_options": {
+      "mode": "wavefunction_only",
+      "legacy_path": "output_wavefunction/results"
+    },
+    "solver_options": {
+      "backend": "zhetrf",
+      "dense_limit": 1000,
+      "zhetrf_max_n": 4096,
+      "zhetrf_max_workspace_mib": 1024,
+      "bloch_assembly": "grouped"
+    },
+    "wavefunction_options": {
+      "kpoints": ["VBM", "CBM", [0.0, 0.0, 0.21]],
+      "bands": ["VB", "CB", "CB+1"],
+      "solver": "auto",
+      "projection": "mulliken",
+      "save_coefficients": true,
+      "degeneracy_tol": 1e-5,
+      "plot_degenerate_sum": true,
+      "plot": true,
+      "plot_types": ["atomic", "axial"]
+    }
+  }
+}

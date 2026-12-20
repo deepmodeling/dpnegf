@@ -302,13 +302,15 @@ def _bisect_rank_intervals(hamiltonian, overlap, ranks, energy_bounds, edge_tol,
     return intervals, len(counts)
 
 
-def _solve_dense(hamiltonian, overlap, ranks):
+def _solve_dense(hamiltonian, overlap, ranks, *, return_vectors=False):
     """Solve selected generalized eigenvalues with a dense LAPACK driver.
 
     Args:
         hamiltonian (scipy.sparse.spmatrix): Hamiltonian matrix.
         overlap (scipy.sparse.spmatrix): Overlap matrix.
         ranks (list[int]): Requested one-based band indices.
+        return_vectors (bool): Return energies and corresponding columns instead
+            of the energy-only spectrum and allowance.
 
     Returns:
         tuple: Ordered ``rank: (energy_eV, allowance_eV)`` values and the
@@ -316,17 +318,23 @@ def _solve_dense(hamiltonian, overlap, ranks):
         interval is used, not because floating-point error is certified zero.
     """
     if not ranks:
+        if return_vectors:
+            return np.empty(0), np.empty((hamiltonian.shape[0], 0), complex)
         return {}, 0.0
     first, last = min(ranks) - 1, max(ranks) - 1
     try:
-        values = linalg.eigh(
+        solution = linalg.eigh(
             hamiltonian.toarray(), overlap.toarray(),
-            eigvals_only=True, subset_by_index=[first, last], driver="gvx",
+            eigvals_only=not return_vectors, subset_by_index=[first, last], driver="gvx",
             check_finite=False,
         )
     except linalg.LinAlgError as exc:
         raise ValueError(f"Dense generalized eigensolver failed; H/S may be non-Hermitian or S not positive definite: {exc}") from exc
-    selected = {rank: float(values[rank - min(ranks)]) for rank in ranks}
+    if return_vectors:
+        values, vectors = solution
+        indices = np.asarray(ranks) - first - 1
+        return values[indices], vectors[:, indices]
+    selected = {rank: float(solution[rank - first - 1]) for rank in ranks}
     return {rank: (value, 0.0) for rank, value in selected.items()}, 0.0
 
 
@@ -369,9 +377,18 @@ def _solve_inertia(hamiltonian, overlap, ranks, solver_options, *, plan=None, st
     return intervals, max((item[1] for item in intervals.values()), default=0.0), probes
 
 
+def eigenpair_errors(energies, coefficients, hc, sc, *, floor=1.0):
+    """Measure residuals and S-orthogonality, using an absolute test near zero."""
+    residual_vectors = hc - sc * energies[np.newaxis, :]
+    denominator = np.linalg.norm(hc, axis=0) + np.abs(energies) * np.linalg.norm(sc, axis=0)
+    residuals = np.linalg.norm(residual_vectors, axis=0) / np.maximum(denominator, floor)
+    gram = np.dot(coefficients.conj().T, sc)
+    return residuals, float(np.max(np.abs(gram - np.eye(len(energies)))))
+
+
 def _solve_shift_invert(
     hamiltonian, overlap, ranks, solver_options, shift_hint=None,
-    *, plan=None, stats=None, runtime=None, secondary_shift_hint=None,
+    *, plan=None, stats=None, runtime=None, secondary_shift_hint=None, return_vectors=False,
 ):
     """Solve requested bands near a shift and verify their global band indices.
 
@@ -387,6 +404,8 @@ def _solve_shift_invert(
         ranks (list[int]): Requested one-based global band indices.
         solver_options (dict): Shift, energy-bound, and dense-fallback controls.
         shift_hint (float, optional): Warm-start shift in eV.
+        return_vectors (bool): Return energies, verified Ritz columns and solver
+            name. An energy-only inertia fallback is forbidden in this mode.
 
     Returns:
         tuple: Ordered spectrum, maximum allowance in eV, inertia-probe count,
@@ -396,6 +415,10 @@ def _solve_shift_invert(
         ValueError: If the overlap cannot be verified as positive definite.
     """
     n = hamiltonian.shape[0]
+    if return_vectors and max(ranks) - min(ranks) + 1 > n - 2:
+        if n > max(2, solver_options["dense_limit"]):
+            raise RuntimeError("Requested eigenvector window exceeds the ARPACK limit. Use the dense solver.")
+        return (*_solve_dense(hamiltonian, overlap, ranks, return_vectors=True), "dense-fallback")
     if n <= 2:
         values, allowance = _solve_dense(hamiltonian, overlap, ranks)
         return values, allowance, 0, "dense-fallback"
@@ -489,22 +512,26 @@ def _solve_shift_invert(
             values, vectors = np.asarray(values[order]), np.asarray(vectors[:, order])
 
             # Rayleigh-Ritz removes loss of S-orthogonality from the ARPACK subspace.
-            projected_h = vectors.conj().T @ (hamiltonian @ vectors)
-            projected_s = vectors.conj().T @ (overlap @ vectors)
+            adjoint = vectors.conj().T
+            projected_h = np.dot(adjoint, hamiltonian @ vectors)
+            projected_s = np.dot(adjoint, overlap @ vectors)
+            if not np.isfinite(projected_h).all() or not np.isfinite(projected_s).all():
+                last_error = RuntimeError("Non-finite Rayleigh-Ritz projection.")
+                break
             try:
                 ritz, rotation = linalg.eigh(projected_h, projected_s, check_finite=False)
             except linalg.LinAlgError as exc:
                 last_error = RuntimeError(f"Rayleigh-Ritz projection failed near shift {current_shift:g} eV: {exc}")
                 break
-            coefficients = vectors @ rotation
+            coefficients = np.dot(vectors, rotation)
             hc = hamiltonian @ coefficients
             sc = overlap @ coefficients
-            residual_vectors = hc - sc * ritz[np.newaxis, :]
-            denominator = np.linalg.norm(hc, axis=0) + np.abs(ritz) * np.linalg.norm(sc, axis=0)
-            residuals = np.linalg.norm(residual_vectors, axis=0) / np.maximum(denominator, np.finfo(float).tiny)
-            orthogonality = coefficients.conj().T @ sc - np.eye(len(ritz))
-            orth_error = float(np.max(np.abs(orthogonality)))
-            if float(np.max(residuals)) > 1e-8 or orth_error > 1e-7:
+            # Preserve relative allowances for energy-only spectrum caches.
+            residuals, orth_error = eigenpair_errors(
+                ritz, coefficients, hc, sc, floor=1.0 if return_vectors else np.finfo(float).tiny,
+            )
+            if (not np.isfinite(residuals).all() or not math.isfinite(orth_error)
+                    or float(np.max(residuals)) > 1e-8 or orth_error > 1e-7):
                 last_error = RuntimeError(
                     "Shift-invert Ritz checks failed: max residual="
                     f"{np.max(residuals):.3e}, S-orthogonality error={orth_error:.3e}."
@@ -540,6 +567,9 @@ def _solve_shift_invert(
                     break
                 margin *= 3
             if action == "complete":
+                if return_vectors:
+                    indices = np.asarray(ranks) - low_count - 1
+                    return ritz[indices], coefficients[:, indices], "shift-invert"
                 results = {}
                 for rank in ranks:
                     index = rank - low_count - 1
@@ -582,8 +612,15 @@ def _solve_shift_invert(
             n_eigs = min(max_eigs, max(n_eigs + 4, n_eigs * 2))
 
     if n <= solver_options["dense_limit"]:
+        if return_vectors:
+            return (*_solve_dense(hamiltonian, overlap, ranks, return_vectors=True), "dense-fallback")
         dense_values, dense_allowance = _solve_dense(hamiltonian, overlap, ranks)
         return dense_values, dense_allowance, probes, "dense-fallback"
+    if return_vectors:
+        raise RuntimeError(
+            f"Could not verify shift-invert eigenvectors ({last_error}). "
+            "Inertia cannot supply wavefunctions. Use the dense solver if memory permits."
+        )
     # A single Arnoldi run cannot resolve both copies of an exactly degenerate
     # eigenvalue: the returned subspace is then rank deficient and the Ritz
     # checks above reject every shift.  The checked inertia solver counts
