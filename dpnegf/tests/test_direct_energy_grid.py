@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -41,6 +44,66 @@ def test_direct_input_generates_exact_runner_grid(key, energies, expected):
     assert negf.energy_grid is negf.uni_grid
     # The Python API also accepts either spelling without JSON normalization.
     np.testing.assert_array_equal(direct_nodes({key: energies}), expected)
+
+
+def _chain_runner(tmp_path, energies, outputs, *, scf=False):
+    from dptb.nn.build import build_model
+    from dpnegf.runner.NEGF import NEGF
+
+    data = Path(__file__).parent / "data/test_negf/test_negf_run"
+    chain = json.loads((data / "negf_chain_new.json").read_text())
+    raw = config("energies", energies)
+    raw["task_options"].update(
+        scf=scf,
+        e_fermi=chain["task_options"]["e_fermi"],
+        density_options={"method": "Fiori", "integrate_way": "direct"},
+        output_options=outputs,
+        self_energy_options={"numba_jit": False, "parallel": {"n_workers": 1}},
+    )
+    return NEGF(
+        model=build_model(
+            checkpoint=str(data / "nnsk_C_new.json"), common_options={"device": "cpu"}
+        ),
+        structure=str(data / "chain.vasp"),
+        AtomicData_options=chain["AtomicData_options"],
+        results_path=str(tmp_path),
+        **normalize_run(raw)["task_options"],
+    )
+
+
+@pytest.mark.parametrize(
+    "outputs", [{"tc": True}, {"dos": True, "ldos": True}], ids=["tc", "dos-ldos"]
+)
+def test_single_energy_skips_fiori_integration(tmp_path, outputs):
+    runner = _chain_runner(tmp_path, [0.125], outputs)
+    assert getattr(runner, "density", None) is None
+    runner.compute()
+    result = runner.out
+    np.testing.assert_array_equal(result["energy_grid"], [0.125])
+    if outputs.get("tc"):
+        # The ideal chain has one open channel at this energy.
+        np.testing.assert_allclose(result["T_avg"], [1.0], rtol=0, atol=1e-5)
+    else:
+        k = str(result["k"][0])
+        dos = result["DOS"][k]
+        assert dos.shape == (1,) and dos.item() > 0
+        torch.testing.assert_close(
+            result["LDOS"][k].sum(dim=-1), dos, rtol=1e-6, atol=1e-10
+        )
+
+
+@pytest.mark.parametrize("requirement", ["scf", "density", "potential"])
+def test_fiori_initialized_when_required(tmp_path, requirement):
+    from dpnegf.negf.density import Fiori
+
+    outputs = {"tc": True}
+    if requirement != "scf":
+        outputs[requirement] = True
+    runner = _chain_runner(tmp_path, [-0.125, 0.125], outputs, scf=requirement == "scf")
+    assert isinstance(runner.density, Fiori)
+    torch.testing.assert_close(
+        runner.density.integrate_range, runner.energy_grid, rtol=0, atol=0
+    )
 
 
 def test_direct_cache_precision_collision_rejected_before_run():
