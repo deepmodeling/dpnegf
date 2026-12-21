@@ -10,7 +10,8 @@ from dpnegf.runner.band import BandGapCalculator
 
 HERE = Path(__file__).resolve().parent
 OUTPUTS = {
-    "superlu": "output_api",
+    "bandgap": "output_bandgap",
+    "effective_mass_only": "output_effective_mass_only",
     "wavefunction": "output_wavefunction",
     "wavefunction_only": "output_recovered",
 }
@@ -21,16 +22,12 @@ def run_example(name):
     cache = config["task_options"]["cache_options"]
     results = HERE / OUTPUTS[name] / "results"
 
-    if cache.get("mode") == "wavefunction_only":
+    if cache.get("legacy_path"):
         # Resolve the source relative to this example even when launched elsewhere.
         cache["legacy_path"] = str(HERE / cache["legacy_path"])
-    else:
+    if cache.get("mode") != "wavefunction_only":
         config["structure"] = HERE / "cnt7_0_len6.xyz"
         config["checkpoint"] = HERE / "nnenv.cnt.pth"
-        # Reuse the matching SuperLU CLI cache if available.
-        cli_cache = HERE / "output_cli/results/hs_blocks.npz"
-        if name == "superlu" and cli_cache.is_file():
-            cache["path"] = str(cli_cache)
     calculator = BandGapCalculator(results_path=results, **config)
     return calculator.compute(), results
 
@@ -50,7 +47,7 @@ def print_wavefunctions(manifest, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("example", nargs="?", choices=OUTPUTS, default="superlu")
+    parser.add_argument("example", nargs="?", choices=OUTPUTS, default="bandgap")
     result, results = run_example(parser.parse_args().example)
 
     print(f"Gap: {result['signed_gap_eV']:.6f} eV ({result['gap_status']})")
@@ -62,6 +59,8 @@ def main():
     print(f"H/S cache hit: {cache['hit']}")
     if cache["status"] == "wavefunction_only":
         print(f"Restored gap and H/S from {cache['source_results']}")
+    elif cache["status"] == "legacy_migrated":
+        print(f"Reused band edges for local effective masses ({cache['spectrum_migrations']} spectra imported)")
     else:
         print(f"Gap solver: {result['solver']}")
         print(f"Spectrum hits: {cache['spectrum_hits']}, misses: {cache['spectrum_misses']}")

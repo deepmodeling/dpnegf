@@ -681,6 +681,8 @@ def run_options():
     args = [
         Argument("task_options", dict, sub_fields=[], optional=True, sub_variants=[task_options()], doc = doc_task),
         Argument("structure", [str,None], optional=True, default=None, doc = doc_structure),
+        Argument("output", str, optional=True,
+                 doc="Output directory relative to the working directory. CLI -o takes precedence."),
         Argument("pbc", [None, bool, list], optional=True, doc=doc_pbc, default=None),
         Argument("use_gui", bool, optional=True, default=False, doc = doc_gui),
         Argument("device", [str,None], optional = True, default=None, doc = doc_device),
@@ -697,6 +699,8 @@ def normalize_run(data):
     run_op = run_options()
     data = run_op.normalize_value(data)
     run_op.check_value(data, strict=True)
+    if "output" in data and not data["output"].strip():
+        raise ValueError("output must be a nonempty directory path")
 
     if data.get("task_options", {}).get("task") == "negf":
         from dpnegf.utils.parrallel import validate_rgf_options

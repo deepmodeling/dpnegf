@@ -479,7 +479,7 @@ def test_two_matched_chains_and_known_scatterer():
 
 @pytest.mark.parametrize('nblocks,energy', [(5, .2), (10, 0.)])
 def test_cnt55_periodic_pi_model(nblocks, energy):
-    from examples.transmission_eigenchannels.run_cnt55 import cnt_context
+    from .cnt_reference import cnt_context
     c, atoms = cnt_context(nblocks=nblocks, energy=energy)
     result = transmission_eigenchannels(c, n_channels=2, return_format='original')
     torch.testing.assert_close(result['tau_all'][:2], torch.ones(2, dtype=torch.float64), atol=2e-6, rtol=0)
@@ -488,16 +488,68 @@ def test_cnt55_periodic_pi_model(nblocks, energy):
     assert result['mulliken_weights'].shape == (len(atoms), 2)
 
 
+def test_cnt_api_uses_json_and_standard_results(tmp_path, monkeypatch):
+    import json
+    from examples.transmission_eigenchannels.plot_cli import load_results, plot_results
+    from examples.transmission_eigenchannels.run_cnt55 import HERE, run_example
+
+    config = json.loads((HERE / 'input.json').read_text())
+    task = config['task_options']
+    task['energy_grid'] = {'method': 'direct', 'energies': [0.]}
+    task['trans_eigs_options']['incoming'] = 'right'
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    (inputs / 'input.json').write_text(json.dumps(config))
+    (inputs / config['structure']).write_bytes((HERE / config['structure']).read_bytes())
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / 'output'
+    run_example(input_path=inputs / 'input.json')
+    assert (output / 'run_config.json').is_file()
+    assert not (output / 'figures').exists()
+    out, atoms, channels = load_results()
+    k = str(out['k'][0])
+    assert len(out['trans_eigchannel'][k]) == len(out['trans_eigvals'][k]) == 1
+    assert channels['incoming'] == 'right'
+    assert channels['coefficients'].shape == channels['mulliken_weights'].shape == (200, 2)
+    assert len(atoms) == 200
+    torch.testing.assert_close(channels['tau_selected'], torch.ones(2, dtype=torch.float64),
+                               atol=2e-6, rtol=0)
+    with pytest.raises(ValueError, match='absent'):
+        load_results(output, .2)
+    figures = plot_results()
+    assert figures.resolve() == output / 'figures'
+    assert {path.name for path in figures.iterdir()} == {
+        'transmission_eigenvalues.png', 'transmission_spectrum.csv',
+        'eigenchannels.png', 'mulliken_weights.png', 'mulliken_weights.csv',
+    }
+
+
+def test_cnt_spectrum_only_without_channels(tmp_path):
+    import numpy as np
+    from examples.transmission_eigenchannels.plot_cli import plot_results
+
+    results = tmp_path / 'results'
+    results.mkdir()
+    record = dict(energy=.25, tau_all=torch.tensor([.75, .5]), T_spectral=1.25, T_caroli_raw=1.25)
+    torch.save({'k': [0], 'trans_eigvals': {'0': [record]}}, results / 'negf.out.pth')
+    figures = plot_results(tmp_path, plots=['spectrum'])
+    assert {path.name for path in figures.iterdir()} == {
+        'transmission_eigenvalues.png', 'transmission_spectrum.csv',
+    }
+    row = np.loadtxt(figures / 'transmission_spectrum.csv', delimiter=',', skiprows=1)
+    np.testing.assert_allclose(row, [.25, .75, .5, 1.25, 1.25], rtol=0, atol=1e-14)
+
+
 def test_cnt_mulliken_plot_and_csv(tmp_path):
     import numpy as np
-    from examples.transmission_eigenchannels.plot_mulliken import plot_mulliken
-    from examples.transmission_eigenchannels.run_cnt55 import cnt_model
+    from examples.transmission_eigenchannels.plot_cli import TubeGeometry, plot_mulliken
+    from .cnt_reference import cnt_model
 
     atoms = cnt_model()[0]
     weights = torch.linspace(-.1, .5, len(atoms) * 2, dtype=torch.float64).reshape(-1, 2)
     channels = dict(mulliken_weights=weights, selected_indices=torch.tensor([1, 0]),
                     tau_selected=torch.tensor([.5, 1.]), energy=0., incoming='left')
-    plot_mulliken(tmp_path, atoms, channels)
+    plot_mulliken(tmp_path, TubeGeometry(atoms), channels)
     assert (tmp_path / 'mulliken_weights.png').stat().st_size > 0
     csv = tmp_path / 'mulliken_weights.csv'
     assert csv.read_text().splitlines()[0].endswith('channel_2,channel_1,sum')

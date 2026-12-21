@@ -12,16 +12,65 @@ checkpoint `nnenv.cnt.pth` are included.
 
 ## Choose a calculation
 
+Start with a **normal run** if you need a band gap or have changed the
+structure, checkpoint or electron filling. If you already have the gap and
+saved H/S for the same system, follow the **Yes** branch to reuse them.
+The four inputs are alternatives. A normal run can provide everything you need.
+
+```mermaid
+flowchart TD
+    start{"Reuse saved<br/>gap and H/S?"}
+    start -->|No| normal["Normal run<br/>Supply the structure<br/>and checkpoint"]
+    start -->|Yes| reuse["Recovery run<br/>Set legacy_path and pick<br/>a new output directory"]
+    normal -->|Gap and masses| mass["input_bandgap.json"]
+    normal -->|Gap and wavefunctions| wave["input_wavefunction.json"]
+    reuse -->|Effective masses| fit["input_effective_mass_only.json"]
+    reuse -->|Wavefunctions| states["input_wavefunction_only.json"]
+    mass --> search["Build or reuse H/S<br/>Search the k grid"]
+    wave --> search
+    search --> read["Check gap.json and<br/>the requested outputs<br/>Keep results/ for reuse"]
+    fit --> local["Supply the structure<br/>and checkpoint<br/>Verify saved band edges"]
+    states --> solve["Choose k points and bands<br/>Restore H/S and occupation"]
+    local --> masses["Compute local masses<br/>effective_mass.json"]
+    solve --> plots["Solve eigenstates<br/>wavefunctions/manifest.json"]
+    classDef inputs fill:#e6f4f1,stroke:#237568,color:#123c34
+    class mass,wave,fit,states inputs
+```
+
+**Gap only or both outputs.** Start from `input_bandgap.json`. Under
+`task_options.output_options`, set `effective_mass` to `false` for the gap alone.
+For both outputs, keep `effective_mass` enabled and set `wavefunction` to
+`true`. Copy `task_options.wavefunction_options` from `input_wavefunction.json`
+to use the same k points and bands as the wavefunction example.
+
+**Check the results.** Look under `OUTPUT/results/` for each requested quantity.
+
+- **Gap** — Check `signed_gap_eV`, `converged` and `gap_status` in `gap.json`.
+  If the gap has not converged, revisit the [k grid](#solver-input-core-options)
+  and rerun the normal search.
+- **Effective masses** — These require a converged `positive_gap` for a periodic
+  system. In `effective_mass/effective_mass.json`, check each carrier's
+  `converged` flag before using `mass_over_m0`.
+- **Wavefunctions** — Use `wavefunctions/manifest.json` to find each k point's
+  plots and coefficients. If the saved gap has not converged, choose explicit
+  k points instead of `VBM` and `CBM` for recovery.
+
+### Inputs and commands
+
 | Input | Calculation | Example output |
 |---|---|---|
-| [input_wavefunction.json](input_wavefunction.json) | Find the gap and plot selected eigenstates | `output_wavefunction/` |
-| [input_wavefunction_only.json](input_wavefunction_only.json) | Solve new states using the preceding run's saved H/S | `output_recovered/` |
-| [input_superlu.json](input_superlu.json) | Gap and five-point effective masses with checked SuperLU | `output_cli/` |
-| [input_zhetrf.json](input_zhetrf.json) | Same physical settings with LAPACK ZHETRF | `output_zhetrf/` |
-| [input_five_point_optimized.json](input_five_point_optimized.json) | ZHETRF, gap-window shifts and grouped Bloch assembly | `output_optimized/` |
-| [input_final_migration.json](input_final_migration.json) | Verify inherited edges and compute local effective masses from `output_optimized/` | `output_migrated/` |
+| [input_bandgap.json](input_bandgap.json) | [Find the gap and compute five-point effective masses](#run-with-the-cli) | `output_bandgap/` |
+| [input_effective_mass_only.json](input_effective_mass_only.json) | [Verify saved band edges and recompute effective masses](#compute-only-effective-mass-from-saved-results) using `output_bandgap/` | `output_effective_mass_only/` |
+| [input_wavefunction.json](input_wavefunction.json) | [Find the gap and plot selected eigenstates](#plot-selected-wavefunctions) | `output_wavefunction/` |
+| [input_wavefunction_only.json](input_wavefunction_only.json) | [Solve new states](#2-solve-other-states-from-the-saved-matrices) using the saved H/S from `output_wavefunction/` | `output_recovered/` |
 
-[Python API examples](#run-with-the-python-api) use the same JSON files.
+Each `_only` input defaults to the results of the row above it. Both skip
+inference and the global gap search. For example, to plot states after
+running `input_bandgap.json`, set `cache_options.legacy_path` in
+`input_wavefunction_only.json` to `"output_bandgap/results"` and run the
+[recovery command](#2-solve-other-states-from-the-saved-matrices) directly.
+The [Python API](#run-with-the-python-api) uses the same inputs and output
+directories.
 
 ## Plot selected wavefunctions
 
@@ -107,8 +156,7 @@ allow only Γ and produce the atomic plot alone.
 ## Solver input core options
 
 `dpnegf run` parses strict JSON. Omit comments from input files. The
-annotated settings below match `input_superlu.json` and `input_zhetrf.json`
-except for the documented `backend` switch.
+annotated settings below describe `task_options` in `input_bandgap.json`.
 
 ```jsonc
 "structure_options": {
@@ -124,13 +172,15 @@ except for the documented `backend` switch.
 },
 "solver_options": {
   "method": "shift-invert",  // spectrum solver: auto / dense / inertia / shift-invert
-  "backend": "superlu",      // checked SuperLU here; input_zhetrf.json selects "zhetrf" for
-                             // dense complex Hermitian Bunch-Kaufman inertia counting
+  "backend": "zhetrf",       // LAPACK ZHETRF or checked SuperLU ("superlu") for inertia counting
   "dense_limit": 1000,       // with method=auto, dimensions <= this use dense, larger use inertia
   "edge_tol": 1e-05,         // energy interval width of the inertia bisection (eV)
   "energy_bounds": [-10.0, 10.0],  // initial energy interval for inertia counts (eV); expands when needed
-  "energy_shift": null       // shift-invert sigma hint (eV); null = coarse location on the first k,
-                             // warm start from the nearest solved k afterwards
+  "energy_shift": null,      // automatically choose the first shift and warm-start later k points
+  "zhetrf_max_n": 4096,
+  "zhetrf_max_workspace_mib": 1024,
+  "shift_hint_policy": "gap_window",
+  "bloch_assembly": "grouped"
 },
 "k_options": {
   "initial_nk": 9,           // initial half-BZ nested grid (>= 3); grids refine as n -> 2(n-1)+1
@@ -166,19 +216,14 @@ Select ZHETRF with `"backend": "zhetrf"`. It performs dense complex Hermitian
 Bunch–Kaufman factorization for inertia counting when `method` is `inertia` or
 `shift-invert`, or when `method="auto"` resolves to inertia; shift-invert still
 obtains the requested eigenpairs separately.
-With `method="dense"`, no inertia backend is used. The resource-related solver
-configuration used by `input_five_point_optimized.json` is:
+With `method="dense"`, no inertia backend is used.
 
-```json
-"solver_options": {
-  "method": "shift-invert",
-  "backend": "zhetrf",
-  "zhetrf_max_n": 4096,
-  "zhetrf_max_workspace_mib": 1024,
-  "shift_hint_policy": "gap_window",
-  "bloch_assembly": "grouped"
-}
-```
+To compare backends, change only `task_options.solver_options.backend` to
+`"superlu"` in a copy of `input_bandgap.json` and use a separate output
+directory. Both backends support `gap_window` and `grouped`. To reproduce the
+previous baseline examples with either backend, also set `shift_hint_policy`
+to `"midgap"` and `bloch_assembly` to `"direct"`, and use the default resource
+limits below.
 
 | Option | Default | Meaning |
 |---|---:|---|
@@ -205,7 +250,7 @@ confirm what actually ran. Runtime degradation also sets
 `runtime_degraded=true` and `spectrum_reusable=false`.
 
 For this 2184-orbital CNT, the default 3000-dimensional and 512-MiB limits are
-sufficient. The optimized input uses 4096 and 1024 as an explicit larger-system
+sufficient. `input_bandgap.json` uses 4096 and 1024 as an explicit larger-system
 configuration; those values are not required to run this example.
 
 The library default is `sampling_strategy="adaptive"`: band-edge refinement
@@ -260,9 +305,9 @@ To reuse an existing CLI bandgap without repeating its global search:
 from dpnegf.band.effective_mass import EffectiveMassCalculator
 
 calculator = EffectiveMassCalculator.from_bandgap_cache(
-    "output_cli",
+    "output_bandgap",
     options={"sampling_strategy": "five_point"},
-    results_path="output_cli/results/effective_mass_five_point",
+    results_path="output_bandgap/results/effective_mass_five_point",
 )
 result = calculator.compute()
 ```
@@ -278,43 +323,19 @@ below `5e-5`.
 
 ## Run with the CLI
 
-Run the checked SuperLU backend:
+Run the gap search and five-point effective-mass calculation with LAPACK ZHETRF.
 
 ```bash
-dpnegf run input_superlu.json \
+dpnegf run input_bandgap.json \
   -i nnenv.cnt.pth \
   -stu cnt7_0_len6.xyz \
-  -o output_cli
+  -o output_bandgap
 ```
 
-Run the same calculation with LAPACK ZHETRF inertia counting:
-
-```bash
-dpnegf run input_zhetrf.json \
-  -i nnenv.cnt.pth \
-  -stu cnt7_0_len6.xyz \
-  -o output_zhetrf
-```
-
-The two input files differ only in `solver_options.backend`; their physical
-parameters, k-grid search, energy tolerances and effective-mass settings are
-identical.
-
-Run the optimized five-point calculation from the example directory.
-
-```bash
-dpnegf run input_five_point_optimized.json \
-  -i nnenv.cnt.pth \
-  -stu cnt7_0_len6.xyz \
-  -o output_optimized
-```
-
-This configuration explicitly selects `"shift_hint_policy": "gap_window"` and
-`"bloch_assembly": "grouped"`. The library defaults remain `midgap` and
-`direct`. It also raises the ZHETRF limits to 4096 orbitals and 1024 MiB; the
-2184-orbital example already fits the default 3000-orbital and 512-MiB limits.
-`gap.json` and `effective_mass/effective_mass.json` report separate real-call
-statistics for the bandgap and effective-mass stages.
+See [backend and resource options](#zhetrf-backend-and-resource-options)
+to switch to SuperLU. The files `gap.json` and
+`effective_mass/effective_mass.json` in `output_bandgap/results/` report
+solver statistics for the two stages separately.
 
 The first run performs the e3 inference and solves the nested k grids.
 Effective-mass refinement adds real local solves around the
@@ -346,9 +367,18 @@ cal_bandgap finished: positive_gap, converged=True.
 ## Run with the Python API
 
 [run_api.py](run_api.py) loads the same JSON settings as the CLI and resolves
-paths relative to the script. The two wavefunction commands share the CLI
-output directories, so you can also run the first step with the CLI and the
-second with Python.
+paths relative to the script. You can use the CLI for the first step and
+Python for recovery, or vice versa.
+
+Run the bandgap calculation (the default), then recompute effective masses
+from `output_bandgap/results/` in a separate directory.
+
+```bash
+python run_api.py bandgap
+python run_api.py effective_mass_only
+```
+
+For wavefunctions, run the following pair.
 
 ```bash
 python run_api.py wavefunction
@@ -360,17 +390,9 @@ normalization error for each k point. In `eigenstates.npz`, column `j` of
 `atomic_weights` belongs to `band_indices[j]` and sums to one across the
 168 atoms. Individual Mulliken weights can be negative.
 
-```bash
-python run_api.py
-```
-
-The default command runs the SuperLU gap and effective-mass example in
-`output_api/results/`. It reuses the cache at `output_cli/results/hs_blocks.npz`
-when present and otherwise creates its own cache in `output_api/results/`.
-
 ## Expected effective-mass results
 
-The optimized five-point calculation gives the following representative
+The five-point calculation in `input_bandgap.json` gives the following representative
 results. The first column uses fresh inference with the supplied checkpoint
 and Torch 2.9.1. The second uses the original frozen H/S reference.
 
@@ -422,7 +444,7 @@ files and are written under `OUTPUT/results/effective_mass/`:
 
 ## Resume effective mass from an existing bandgap cache
 
-A completed `output_cli` can be reused without rebuilding the model or running
+A completed `output_bandgap` can be reused without rebuilding the model or running
 the global bandgap search again. Disk restoration requires a verifiable
 `matrix_identity` in `gap.json`. Legacy results without this field are rejected;
 rerun `cal_bandgap` with the trusted H/S cache before computing effective mass:
@@ -430,7 +452,7 @@ rerun `cal_bandgap` with the trusted H/S cache before computing effective mass:
 ```python
 from dpnegf.band.effective_mass import EffectiveMassCalculator
 
-calculator = EffectiveMassCalculator.from_bandgap_cache("output_cli")
+calculator = EffectiveMassCalculator.from_bandgap_cache("output_bandgap")
 state = calculator.inspect_cache()
 print(state.stage, state.ready)  # bandgap_converged True
 result = calculator.compute()
@@ -442,15 +464,15 @@ local spectra to the shared cache, and does not rewrite `gap.json` or the
 original band-structure outputs. Its own `state.json` supports continuation
 from the last committed local fitting level.
 
-### Migrate an early cache and compute only effective mass
+### Compute only effective mass from saved results
 
-Run the [optimized calculation](#run-with-the-cli) first. Then use the
-shipped migration input to verify the original band edges and evaluate
-effective masses in a new directory.
+Run the [bandgap calculation](#run-with-the-cli) first. Then verify the band
+edges from `output_bandgap/results/` and evaluate effective masses in a new
+directory.
 
 ```bash
-dpnegf run input_final_migration.json \
-  -i nnenv.cnt.pth -stu cnt7_0_len6.xyz -o output_migrated
+dpnegf run input_effective_mass_only.json \
+  -i nnenv.cnt.pth -stu cnt7_0_len6.xyz -o output_effective_mass_only
 ```
 
 To use a historical run instead, set `cache_options.legacy_path` to its

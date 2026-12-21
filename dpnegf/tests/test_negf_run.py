@@ -1,8 +1,35 @@
-from dpnegf.entrypoints.run import run
+import json
+import os
+from pathlib import Path
+
+import numpy as np
 import pytest
 import torch
-import numpy as np
-import os
+
+from dpnegf.entrypoints.main import parse_args
+from dpnegf.entrypoints.run import run
+
+
+@pytest.mark.parametrize("configured, flags, expected", [
+    (None, [], "."),
+    ("output", [], "output"),
+    ("output", ["-o", "custom"], "custom"),
+    ("output", ["-o", "./"], "."),
+])
+def test_run_output_precedence(tmp_path, monkeypatch, configured, flags, expected):
+    example = Path(__file__).resolve().parents[2] / "examples/transmission_eigenchannels"
+    config = json.loads((example / "input.json").read_text())
+    config.pop("output")
+    if configured is not None:
+        config["output"] = configured
+    config["structure"] = str(example / config["structure"])
+    config["task_options"]["energy_grid"] = {"method": "direct", "energies": [0.]}
+    monkeypatch.chdir(tmp_path)
+    Path("input.json").write_text(json.dumps(config))
+    args = parse_args(["run", "input.json", "-i", str(example / "model.json"), *flags])
+    run(**vars(args))
+    assert (tmp_path / expected / "results/negf.out.pth").is_file()
+    assert list(tmp_path.rglob("run_config.json")) == [tmp_path / expected / "run_config.json"]
 
 
 @pytest.fixture(scope='session', autouse=True)

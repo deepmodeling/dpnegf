@@ -1,5 +1,6 @@
 {
   "structure": "cnt55.xyz",
+  "output": "output",
   "dtype": "float64",
   "device": "cpu",
   "AtomicData_options": {

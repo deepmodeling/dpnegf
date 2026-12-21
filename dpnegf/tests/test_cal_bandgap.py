@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 from unittest.mock import patch
@@ -140,15 +141,31 @@ def test_zhetrf_backend_schema_and_python_api():
         })
 
 
-def test_cnt_example_solver_inputs_differ_only_in_backend():
-    example = ROOT / "examples/CNT_bandgap"
-    superlu = json.loads((example / "input_superlu.json").read_text())
-    zhetrf = json.loads((example / "input_zhetrf.json").read_text())
-    assert superlu["task_options"]["solver_options"]["backend"] == "superlu"
-    assert zhetrf["task_options"]["solver_options"]["backend"] == "zhetrf"
-    assert superlu["task_options"]["effective_mass_options"]["sampling_strategy"] == "five_point"
-    superlu["task_options"]["solver_options"]["backend"] = "zhetrf"
-    assert superlu == zhetrf
+def test_cnt_bandgap_accepts_superlu_backend():
+    config = json.loads((ROOT / "examples/CNT_bandgap/input_bandgap.json").read_text())
+    config["task_options"]["solver_options"]["backend"] = "superlu"
+    options = normalize_run(config)["task_options"]
+    assert options["solver_options"]["backend"] == "superlu"
+    assert options["effective_mass_options"]["sampling_strategy"] == "five_point"
+
+
+@pytest.mark.parametrize("source, recovery", [
+    ("bandgap", "effective_mass_only"),
+    ("wavefunction", "wavefunction_only"),
+])
+def test_cnt_example_recovery_uses_matching_output(source, recovery, monkeypatch):
+    run_example = runpy.run_path(str(ROOT / "examples/CNT_bandgap/run_api.py"))["run_example"]
+    monkeypatch.setattr(BandGapCalculator, "compute", lambda self: self)
+    original, source_results = run_example(source)
+    restored, destination = run_example(recovery)
+    assert original.cache_options["mode"] == "normal"
+    assert restored.cache_options["mode"] == recovery
+    assert Path(restored.cache_options["legacy_path"]) == source_results
+    assert destination != source_results
+    if recovery == "effective_mass_only":
+        assert restored.solver_options == original.solver_options
+        assert restored.effective_mass_options == original.effective_mass_options
+        assert restored.structure == original.structure
 
 
 def test_structure_options_pbc_selects_the_periodic_axis():

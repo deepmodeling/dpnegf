@@ -156,10 +156,11 @@ def test_optimized_configuration_and_defaults():
     assert defaults["shift_hint_policy"] == "midgap"
     assert defaults["bloch_assembly"] == "direct"
     config = json.loads(
-        (ROOT / "examples/CNT_bandgap/input_five_point_optimized.json").read_text()
+        (ROOT / "examples/CNT_bandgap/input_bandgap.json").read_text()
     )
     normalized = normalize_run(config)
     optimized = normalized["task_options"]["solver_options"]
+    assert optimized["backend"] == "zhetrf"
     assert optimized["shift_hint_policy"] == "gap_window"
     assert optimized["bloch_assembly"] == "grouped"
     assert optimized["zhetrf_max_n"] == 4096

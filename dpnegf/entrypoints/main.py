@@ -99,8 +99,8 @@ def main_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         type=str,
-        default="./",
-        help="The output files in postprocess run."
+        default=None,
+        help="Output directory. Overrides 'output' in the input file, otherwise uses the current directory."
     )
 
     return parser
