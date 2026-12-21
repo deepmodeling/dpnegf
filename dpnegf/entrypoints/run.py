@@ -19,7 +19,7 @@ def run(
         INPUT: str,
         init_model: str,
         structure: str,
-        output: str,
+        output: Optional[str],
         log_path: Optional[str],
         log_level: int = 20,
         **kwargs
@@ -35,6 +35,8 @@ def run(
     input_data = j_loader(INPUT)
     explicit_atomic_data_options = input_data.get("AtomicData_options")
     jdata = normalize_run(input_data)
+    if output is None:
+        output = jdata.get("output", "./")
     task_options = j_must_have(jdata, "task_options")
     task = task_options["task"]
     wavefunction_only = task == "cal_bandgap" and task_options["cache_options"]["mode"] == "wavefunction_only"
