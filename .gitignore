@@ -37,6 +37,7 @@ examples/hBN/negf_output_k70/self_energy/*
 examples/hBN/conductance_*
 examples/CNT/negf_profiling
 examples/CNT/output*
+examples/transmission_eigenchannels/output/
 examples/CNT/*long*
 examples/long_cnt/*
 CLAUDE*
