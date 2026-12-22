@@ -377,6 +377,7 @@ def test_parallel_runner_matches_serial(tmp_path, monkeypatch, backend, mode, ba
 
     def record_pool(self, devices, spec, **kwargs):
         # Nothing in this specification can carry the runner or a neural model.
+        assert spec["default_dtype"] == torch.float64
         assert set(spec) == {"default_dtype", "options", "hamiltonian", "device", "leads"}
         assert set(spec["hamiltonian"]) == {
             "cache_path", "device_norbs", "input_orbital_mapping"}

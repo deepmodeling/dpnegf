@@ -3756,7 +3756,7 @@ run_op:
         | type: ``NoneType`` | ``str``, optional, default: ``None``
         | argument path: ``run_op/dtype``
 
-        Floating precision used at build time. 'float32' or 'float64'. Default: None (use the dtype stored in the model ckpt).
+        DeePTB model precision ('float32' or 'float64'). If omitted, the checkpoint determines the precision. NEGF uses float64 energies and complex128 Green's functions for either model precision. cal_bandgap requires float32.
 
     .. _`run_op/AtomicData_options`: 
 

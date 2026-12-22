@@ -20,6 +20,7 @@ from dpnegf.negf.split_btd import show_blocks,split_into_subblocks,split_into_su
 from dpnegf.negf.split_btd import constrained_subblocks
 from dpnegf.negf.lead_property import inspect_self_energy_cache
 from dpnegf.utils.hs_cache import CachedHamiltonian
+from dpnegf.utils.precision import torch_default_dtype
 
 '''
 a Hamiltonian object  that initializes and manipulates device and  lead Hamiltonians for NEGF
@@ -69,11 +70,6 @@ class NEGFHamiltonianInit(CachedHamiltonian):
                  direct_btd_max_mib: Optional[float]=None,
                  ) -> None:
         
-        # TODO: add dtype and device setting to the model
-        # torch.set_default_dtype(torch.float64)
-        
-        torch.set_default_dtype(model.dtype)
-
         if isinstance(torch_device, str):
             torch_device = torch.device(torch_device)
         self.torch_device = torch_device
@@ -90,6 +86,18 @@ class NEGFHamiltonianInit(CachedHamiltonian):
         self.contact_metadata = {}
         self.model = model
         self.model.to(self.torch_device)
+        # DeePTB's scripted MLPs can inherit the default dtype at construction.
+        # Match real weights and buffers to AtomicData without casting complex tensors.
+        if model.dtype == torch.float64:
+            self.model.double()
+        elif model.dtype == torch.float32:
+            self.model.float()
+        # NNSK stores its cutoff map outside the registered buffers. This also
+        # covers models constructed by Python callers under a different default.
+        for module in model.modules():
+            r_map = getattr(module, "r_map", None)
+            if torch.is_tensor(r_map) and r_map.is_floating_point():
+                module.r_map = r_map.to(device=self.torch_device, dtype=model.dtype)
         self.AtomicData_options = AtomicData_options
         self.model.eval()
         
@@ -126,13 +134,14 @@ class NEGFHamiltonianInit(CachedHamiltonian):
         self.self_energy_cache_format = "h5"  # default to h5 format for self-energy cache
         self._self_energy_cache_edge_sizes = None
 
-        self.h2k = HR2HK(
-            idp=model.idp, 
-            edge_field=AtomicDataDict.EDGE_FEATURES_KEY, 
-            node_field=AtomicDataDict.NODE_FEATURES_KEY, 
-            out_field=AtomicDataDict.HAMILTONIAN_KEY, 
-            dtype= model.dtype, 
-            device=self.torch_device,
+        with torch_default_dtype(model.dtype):
+            self.h2k = HR2HK(
+                idp=model.idp,
+                edge_field=AtomicDataDict.EDGE_FEATURES_KEY,
+                node_field=AtomicDataDict.NODE_FEATURES_KEY,
+                out_field=AtomicDataDict.HAMILTONIAN_KEY,
+                dtype=model.dtype,
+                device=self.torch_device,
             )
 
         self.device_id = [int(x) for x in self.stru_options['device']["id"].split("-")]
@@ -305,17 +314,20 @@ class NEGFHamiltonianInit(CachedHamiltonian):
             log.info(msg="=="*40)
         else:
             self.saved_HS_path = self.results_path
-            if self.btd_initialization == "direct":
-                from dpnegf.utils.direct_btd import initialize_direct
-                initialize_direct(self, kpoints, structure_leads)
-            else:
-                self.Hamiltonian_initialized(kpoints,useBloch,bloch_factor,block_tridiagnal,plot_blocks,\
-                                                 lead_atom_range,structure_leads,structure_leads_fold)
+            # AtomicData.from_ase and DeePTB create tensors without a dtype.
+            with torch_default_dtype(self.model.dtype):
+                if self.btd_initialization == "direct":
+                    from dpnegf.utils.direct_btd import initialize_direct
+                    initialize_direct(self, kpoints, structure_leads)
+                else:
+                    self.Hamiltonian_initialized(
+                        kpoints, useBloch, bloch_factor, block_tridiagnal, plot_blocks,
+                        lead_atom_range, structure_leads, structure_leads_fold,
+                    )
             log.info(msg="--"*40)
             log.info(msg=f"The Hamiltonian has been initialized by model.")
             log.info(msg="=="*40)
 
-        # torch.set_default_dtype(torch.float32)
         return  structure_device, structure_leads, structure_leads_fold, \
                 bloch_sorted_indices, bloch_R_lists
 
@@ -508,7 +520,7 @@ class NEGFHamiltonianInit(CachedHamiltonian):
                     })                
 
                 lead_file = os.path.join(self.results_path, "HS_"+kk+".h5") 
-                numpy_dtype = np.float32 if torch.get_default_dtype() == torch.float32 else np.float64
+                numpy_dtype = np.float32 if self.model.dtype == torch.float32 else np.float64
                 
                 with h5py.File(lead_file, "w") as f:
                     for key, items in HS_leads.items():

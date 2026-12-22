@@ -139,7 +139,7 @@ class LeadProperty(object):
             if np.iscomplexobj(energy):
                 energy = torch.tensor(energy, dtype=torch.complex128)
             else:
-                energy = torch.tensor(energy) # Energy relative to Ef
+                energy = torch.tensor(energy, dtype=torch.float64)  # Energy relative to Ef
         
         save_path = self._get_save_path(kpoint, energy, save_format, save_path)
         # log.info(f"Self energy save path: {save_path}")
@@ -309,12 +309,12 @@ class LeadProperty(object):
             if  not hasattr(self, "HLk") \
                 or abs(self.voltage_old-self.voltage)>1e-6 \
                 or self.kpoint is None \
-                or max(abs(self.kpoint-torch.tensor(kpoint)))>1e-6:
+                or max(abs(self.kpoint-torch.as_tensor(kpoint, dtype=torch.float64)))>1e-6:
 
                 self.HLk, self.HLLk, self.HDLk, self.SLk, self.SLLk, self.SDLk \
                     = self.hamiltonian.get_hs_lead(kpoint, tab=self.tab, v=self.voltage)
                 self.voltage_old = self.voltage
-                self.kpoint = torch.tensor(kpoint)
+                self.kpoint = torch.as_tensor(kpoint, dtype=torch.float64).clone()
             
             metadata = getattr(
                 self.hamiltonian, "contact_metadata", {}
@@ -368,8 +368,8 @@ class LeadProperty(object):
                          "using Sancho-Rubio for the Bloch lead.")
             if not hasattr(self, "HL") \
                 or abs(self.voltage_old-self.voltage)>1e-6 \
-                or max(abs(self.kpoint-torch.tensor(kpoint)))>1e-6:
-                self.kpoint = torch.tensor(kpoint)
+                or max(abs(self.kpoint-torch.as_tensor(kpoint, dtype=torch.float64)))>1e-6:
+                self.kpoint = torch.as_tensor(kpoint, dtype=torch.float64).clone()
                 self.voltage_old = self.voltage
 
             bloch_unfolder = Bloch(self.bloch_factor)
@@ -377,7 +377,7 @@ class LeadProperty(object):
             sgf_k = []
             m_size = self.bloch_factor[1]*self.bloch_factor[0]
             for k_bloch in kpoints_bloch:
-                k_bloch = torch.tensor(k_bloch)
+                k_bloch = torch.tensor(k_bloch, dtype=torch.float64)
                 self.HLk, self.HLLk, self.HDLk, self.SLk, self.SLLk, self.SDLk \
                     = self.hamiltonian.get_hs_lead(k_bloch, tab=self.tab, v=self.voltage)
                 
@@ -398,7 +398,8 @@ class LeadProperty(object):
                         if i == j:
                             phase_factor_m[i,j] = 1
                         else:
-                            phase_factor_m[i,j] = torch.exp(torch.tensor(1j)*2*torch.pi*torch.dot(self.bloch_R_list[j]-self.bloch_R_list[i],k_bloch))  
+                            delta = self.bloch_R_list[j] - self.bloch_R_list[i]
+                            phase_factor_m[i, j] = torch.exp(2j * torch.pi * torch.dot(delta, k_bloch))
                 phase_factor_m = phase_factor_m.contiguous()
                 sgf = sgf.contiguous()
                 sgf_k.append(torch.kron(phase_factor_m,sgf)) 
@@ -1033,7 +1034,7 @@ def _precompute_lead_kdata(lead, kpoints_grid):
             kpoints_bloch = bloch_unfolder.unfold_points(list(np.asarray(k, dtype=float).reshape(3)))
             bloch_entries = []
             for k_bloch in kpoints_bloch:
-                kb_tensor = torch.tensor(k_bloch)
+                kb_tensor = torch.tensor(k_bloch, dtype=torch.float64)
                 HLk, HLLk, HDLk, SLk, SLLk, SDLk = lead.hamiltonian.get_hs_lead(
                     kb_tensor, tab=lead.tab, v=lead.voltage
                 )
@@ -1113,7 +1114,7 @@ def _compute_self_energy_from_pack(pack, k, e, eta_lead, method="Lopez-Sancho", 
         if np.iscomplexobj(e):
             energy = torch.tensor(e, dtype=torch.complex128)
         else:
-            energy = torch.tensor(e)
+            energy = torch.tensor(e, dtype=torch.float64)
     else:
         energy = e
 
@@ -1175,7 +1176,7 @@ def _compute_self_energy_from_pack(pack, k, e, eta_lead, method="Lopez-Sancho", 
                     phase_factor_m[i, j] = 1
                 else:
                     phase_factor_m[i, j] = torch.exp(
-                        torch.tensor(1j) * 2 * torch.pi
+                        2j * torch.pi
                         * torch.dot(bloch_R_list[j] - bloch_R_list[i], k_bloch)
                     )
         phase_factor_m = phase_factor_m.contiguous()

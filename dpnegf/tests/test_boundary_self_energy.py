@@ -229,7 +229,7 @@ def test_precomputed_pack_uses_boundary_schur_for_selected_solver():
         pack, kpoint, 0.16, 0.015, method="Boundary-Schur", se_numba_jit=False,
     )
     expected, _ = selfEnergy(
-        h, h01, s, s01, torch.tensor(0.16), hdl, sdl, E_ref=0.11, etaLead=0.015,
+        h, h01, s, s01, 0.16, hdl, sdl, E_ref=0.11, etaLead=0.015,
         method="Sancho-Rubio", numba_jit=False,
     )
     torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-12)

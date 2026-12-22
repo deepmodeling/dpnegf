@@ -158,7 +158,7 @@ class DeviceProperty(object):
             if os.path.exists(os.path.join(self.results_path, "POTENTIAL.pth")):
                 candidate_potential = torch.load(os.path.join(self.results_path, "POTENTIAL.pth"))
             else:
-                candidate_potential = torch.tensor(0.)
+                candidate_potential = torch.tensor(0., dtype=torch.float64)
         else:
             candidate_potential = Vbias
 
@@ -632,7 +632,7 @@ class DeviceProperty(object):
         vm = 0.5 * (vmin+vmax)
         vmid = vm - vmin
         
-        vv = torch.linspace(start=0., end=vmid, steps=int(vmid / 0.1)+1) * 2
+        vv = torch.linspace(start=0., end=vmid, steps=int(vmid / 0.1)+1, dtype=torch.float64) * 2
         cc = []
 
         for dv in vv * 0.5:
@@ -755,7 +755,7 @@ class DeviceProperty(object):
         # check the energy grid satisfied the requirement
         
         na = len(self.norbs_per_atom)
-        local_current = torch.zeros(na, na, device=self.rgf_device)
+        local_current = torch.zeros(na, na, dtype=torch.float64, device=self.rgf_device)
         hd = self.hamiltonian.get_hs_device(
             kpoint=self.kpoint, V=self.V, block_tridiagonal=self.block_tridiagonal, device=self.rgf_device
             )[0][0]

@@ -375,6 +375,114 @@ def test_orthogonal_chain_and_budget(tmp_path):
         initializer.initialize([[0, 0, 0]], block_tridiagnal=True)
 
 
+def test_model_build_restores_default_on_failure(monkeypatch):
+    from dpnegf.utils.precision import build_negf_model
+
+    def fail_build(**kwargs):
+        assert torch.get_default_dtype() == torch.float64
+        raise RuntimeError("checkpoint error")
+
+    torch.set_default_dtype(torch.float32)
+    monkeypatch.setattr("dptb.nn.build.build_model", fail_build)
+    with pytest.raises(RuntimeError, match="checkpoint error"):
+        build_negf_model("model.pth", {"dtype": "float64"})
+    assert torch.get_default_dtype() == torch.float32
+
+
+@pytest.mark.parametrize("mode", ["dense", "direct"])
+def test_hamiltonian_restores_default_dtype(tmp_path, mode, monkeypatch):
+    fixture = ROOT / "dpnegf/tests/data/test_negf/test_negf_run"
+    options = json.loads(
+        (fixture / "negf_chain_new.json").read_text()
+    )["task_options"]["stru_options"]
+    # An element-specific cutoff makes NNSK construct its unregistered r_map.
+    checkpoint = json.loads((fixture / "nnsk_C_new.json").read_text())
+    checkpoint["model_options"]["nnsk"]["hopping"]["rs"] = {"C": 1.6}
+    model_path = tmp_path / "nnsk.json"
+    model_path.write_text(json.dumps(checkpoint))
+    torch.set_default_dtype(torch.float32)
+    for dtype in ("float64", "float32"):
+        model = build_model(
+            checkpoint=str(model_path),
+            common_options={"dtype": dtype, "device": "cpu"},
+        )
+        initializer = NEGFHamiltonianInit(
+            model, {"r_max": 2.0}, str(fixture / "chain.vasp"), True,
+            options["pbc"], options, "eV", results_path=str(tmp_path),
+            btd_initialization=mode,
+        )
+        assert torch.get_default_dtype() == torch.float32
+        assert model.r_map.dtype == model.dtype
+        with torch.no_grad():
+            initializer.initialize([[0, 0, 0]], block_tridiagnal=True)
+        assert torch.get_default_dtype() == torch.float32
+        with h5py.File(tmp_path / "HS_lead_L.h5") as cache:
+            assert cache["HL_real"].dtype == np.dtype(dtype)
+        parts = initializer.get_hs_device(V=0, block_tridiagonal=True)
+        assert all(block.dtype == torch.complex128 for group in parts for block in group)
+
+    # Change the caller's default between construction and inference.
+    torch.set_default_dtype(torch.float64)
+
+    def fail_inference(data):
+        assert data[AtomicDataDict.POSITIONS_KEY].dtype == torch.float32
+        assert torch.get_default_dtype() == torch.float32
+        raise RuntimeError("inference failed")
+
+    monkeypatch.setattr(model, "forward", fail_inference)
+    with pytest.raises(RuntimeError, match="inference failed"):
+        initializer.initialize([[0, 0, 0]], block_tridiagnal=True)
+    assert torch.get_default_dtype() == torch.float64
+
+
+@pytest.mark.parametrize("dtype, ambient", [
+    ("float64", torch.float32),
+    ("float32", torch.float64),
+    (None, torch.float64),
+])
+def test_trinity_eigenchannel_precision(tmp_path, dtype, ambient):
+    from dpnegf.entrypoints.run import run
+
+    torch.set_default_dtype(ambient)
+    torch.set_num_threads(1)
+    examples = ROOT / "examples"
+    config = json.loads(
+        (examples / "transmission_eigenchannels/input.json").read_text()
+    )
+    config["dtype"] = dtype
+    config["AtomicData_options"]["r_max"] = 2.0
+    task = config["task_options"]
+    task["energy_grid"] = {"method": "direct", "energies": [0.2]}
+    regions = task["stru_options"]
+    regions["lead_L"]["id"] = "0-4"
+    regions["device"]["id"] = "4-8"
+    regions["lead_R"]["id"] = "8-12"
+    input_path = tmp_path / "input.json"
+    input_path.write_text(json.dumps(config))
+    run(
+        INPUT=str(input_path),
+        init_model=str(examples / "CNT_bandgap/nnenv.cnt.pth"),
+        structure=str(examples / "atomic_chain_cli/input_files/chain.vasp"),
+        output=str(tmp_path),
+        log_path=None,
+    )
+
+    assert torch.get_default_dtype() == ambient
+    results = tmp_path / "results"
+    with h5py.File(results / "HS_lead_L.h5") as cache:
+        assert cache["HL_real"].dtype == np.dtype(dtype or "float32")
+    output = torch.load(results / "negf.out.pth", weights_only=False)
+    entry = output["trans_eigchannel"]["[0 0 0]"][0]
+    channel = torch.load(results / entry["path"], weights_only=False)
+    assert output["T_avg"].dtype == torch.float64
+    assert channel["coefficients"].dtype == torch.complex128
+    assert channel["coefficients"].shape[1] == 2
+    assert torch.isfinite(channel["coefficients"]).all()
+    torch.testing.assert_close(
+        channel["tau_all"].sum(), channel["T_caroli_raw"], atol=1e-9, rtol=1e-8
+    )
+
+
 def test_cnt_runner_transport_and_cache_reuse(tmp_path):
     results = []
     for mode in ("dense", "direct", "reuse_se", "reuse_hs"):
