@@ -239,7 +239,12 @@ def test_failure_terminates_hung_peer(monkeypatch, mode):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
-def test_process_sentinel_detects_exit_when_descendant_holds_pipe(monkeypatch):
+@pytest.mark.parametrize(
+    "monitor", ["native", "no_waitid"] if hasattr(os, "waitid") else ["native"],
+)
+def test_process_sentinel_detects_exit_when_descendant_holds_pipe(monkeypatch, monitor):
+    if monitor == "no_waitid":
+        monkeypatch.delattr(os, "waitid")
     monkeypatch.setattr(parrallel, "_rgf_worker_main", _worker_exit_with_inherited_pipe)
     context = mp.get_context("spawn")
     child_done_recv, child_done_send = context.Pipe(duplex=False)
@@ -254,6 +259,7 @@ def test_process_sentinel_detects_exit_when_descendant_holds_pipe(monkeypatch):
         with pytest.raises(RGFWorkerError, match="exit-code=7.*task=0"):
             pool.run_energy_loop(torch.arange(1), [0, 0, 0], 0, None, {})
         assert time.monotonic() - started < 2
+        assert not pool.process_watchers[0].is_alive()
     finally:
         spec["release_child"].set()
         assert spec["forked"].is_set()

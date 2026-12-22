@@ -487,6 +487,14 @@ class RGFProcessPool:
                     )
                     break
                 time.sleep(0.05)
+        elif os.name == "posix":
+            # A forked descendant can keep the sentinel pipe open after
+            # the worker exits. Poll the worker's own status instead.
+            while True:
+                exitcode = process.exitcode
+                if exitcode is not None:
+                    break
+                time.sleep(0.05)
         else:
             try:
                 from multiprocessing.connection import wait as wait_connections
