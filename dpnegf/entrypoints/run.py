@@ -107,10 +107,10 @@ def run(
         return result
 
     elif task == "negf":
-        from dptb.nn.build import build_model
+        from dpnegf.utils.precision import build_negf_model
         from dpnegf.runner.NEGF import NEGF
 
-        model = build_model(checkpoint=init_model, common_options=in_common_options)
+        model = build_negf_model(checkpoint=init_model, common_options=in_common_options)
 
         # try:
         #     from pyinstrument import Profiler

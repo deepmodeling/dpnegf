@@ -85,24 +85,58 @@ def plot_spectrum(output, records):
             label=r'$\tau_2$ (second largest)')
     ax.axvline(0, color='0.4', ls=':', label=r'$E_F$')
     ax.set(xlabel=r'$E-E_F$ (eV)', ylabel='Transmission eigenvalue',
-           ylim=(-.03, 1.08), title='Perfect (5,5) CNT: two leading eigenvalues')
+           ylim=(-.03, 1.08), title='CNT transmission eigenvalues')
     ax.grid(alpha=.25)
     ax.legend(loc='lower center')
     fig.savefig(output / 'transmission_eigenvalues.png', dpi=180)
 
 
+def _plot_orbital_coefficients(output, display, counts, channels):
+    """Keep each orbital's phase separate in the original device atom order."""
+    atoms = np.repeat(np.arange(len(counts)), counts)
+    orbitals = np.arange(len(atoms)) - (np.cumsum(counts) - counts)[atoms]
+    grid = np.full((max(counts), len(counts), 2), np.nan, dtype=display.dtype)
+    grid[orbitals, atoms] = display
+    weight = np.abs(grid)**2
+    phase = np.where(weight > 0, np.angle(grid), np.nan)
+    fig = _figure((13, 9))
+    axes = fig.subplots(4, 1, sharex=True)
+    limit = np.nanmax(weight) or 1.
+    for col, index in enumerate(channels['selected_indices'].tolist()):
+        upper, lower = axes[2 * col:2 * col + 2]
+        magnitude = upper.imshow(weight[:, :, col], vmin=0, vmax=limit, cmap='viridis',
+                                 origin='lower', aspect='auto', interpolation='nearest')
+        angle = lower.imshow(phase[:, :, col], vmin=-np.pi, vmax=np.pi, cmap='twilight',
+                             origin='lower', aspect='auto', interpolation='nearest')
+        upper.set_title(f'Channel {index + 1}    τ = {float(channels["tau_selected"][col]):.8f}')
+        fig.colorbar(magnitude, ax=upper, label='|C|²')
+        fig.colorbar(angle, ax=lower, label='Phase (rad)', ticks=[-np.pi, 0, np.pi])
+    for ax in axes:
+        ax.set_ylabel('Local orbital')
+        ax.locator_params(axis='y', integer=True, nbins=6)
+    axes[-1].set_xlabel('Device atom index (original order)')
+    fig.suptitle(f'CNT    ·    {channels["incoming"]} incidence    ·    '
+                 f'E − E$_F$ = {float(channels["energy"]):g} eV')
+    fig.savefig(output / 'eigenchannels.png', dpi=180)
+
+
 def plot_coefficients(output, tube, channels):
-    """Show coefficient magnitudes and display phases for two single-orbital channels."""
+    """Show orbital coefficient magnitudes and relative phases for two channels."""
     if channels['basis_order'] != 'original' or channels['coefficients'].shape[1] != 2:
         raise ValueError('The coefficient plot requires two channels in original orbital order')
-    if channels['coefficients'].shape[0] != len(tube.positions):
-        raise ValueError('The coefficient plot requires one orbital per device carbon atom')
-    xyz = tube.xyz
-    bonds = xyz[tube.pairs]
     coefficients = channels['coefficients'].detach().cpu().numpy()
     # Fix only a display phase; the saved complex coefficients stay untouched.
     references = np.argmax(np.abs(coefficients), axis=0)
     display = coefficients * np.exp(-1j * np.angle(coefficients[references, np.arange(2)]))
+    if len(coefficients) != len(tube.positions):
+        counts = np.asarray(channels['orbital_mapping']['atom_norbs'])
+        if (counts.shape != (len(tube.positions),) or np.any(counts <= 0)
+                or counts.sum() != len(coefficients)):
+            raise ValueError('Orbital counts must cover all device atoms and coefficients')
+        return _plot_orbital_coefficients(output, display, counts, channels)
+
+    xyz = tube.xyz
+    bonds = xyz[tube.pairs]
     weight = np.abs(display)**2
     sizes = 95 * weight / (weight.max() or 1.)
     fig = _figure((12, 8))
@@ -127,7 +161,7 @@ def plot_coefficients(output, tube, channels):
     colorbar.set_label('LCAO coefficient phase (rad)')
     colorbar.set_ticks([-np.pi, 0, np.pi], labels=[r'$-\pi$', '0', r'$\pi$'])
     energy = float(channels['energy'])
-    fig.suptitle(f'(5,5) CNT, {channels["incoming"]} incidence, E - E_F = {energy:g} eV\n'
+    fig.suptitle(f'CNT, {channels["incoming"]} incidence, E - E_F = {energy:g} eV\n'
                  'Marker area: |C|^2 (common scale); color: phase (display gauge)\n'
                  'Nonorthogonal LCAO weights; degenerate channels may rotate', fontsize=12)
     fig.savefig(output / 'eigenchannels.png', dpi=180)
@@ -165,7 +199,7 @@ def plot_mulliken(output, tube, channels):
     cmap = 'RdBu_r' if signed else 'viridis'
     fig = _figure((15, 6.6))
     axes = fig.subplots(2, 3, height_ratios=[.7, 1.])
-    fig.suptitle(f'(5,5) CNT    ·    {channels["incoming"]} incidence    ·    '
+    fig.suptitle(f'CNT    ·    {channels["incoming"]} incidence    ·    '
                  f'E − E$_F$ = {energy:g} eV', fontsize=16)
     for col, title in enumerate(titles):
         top, bottom = axes[:, col]

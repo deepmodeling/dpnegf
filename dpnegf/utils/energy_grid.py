@@ -45,7 +45,7 @@ def trapezoid_weights(energies):
     ] / 2
 
 
-def uniform_nodes(options):
+def uniform_nodes(options, *, dtype=None):
     lo, hi = options["emin"], options["emax"]
 
     if not np.isfinite([lo, hi]).all() or hi <= lo:
@@ -65,8 +65,8 @@ def uniform_nodes(options):
         if n < 2:
             raise ValueError("espacing must produce at least two energy points")
 
-        # Preserve both the node count and torch default dtype of legacy inputs.
-        return torch.linspace(lo, hi, steps=n).numpy()
+        # Preserve the legacy node count. Transport requests double precision.
+        return torch.linspace(lo, hi, steps=n, dtype=dtype).numpy()
 
     if (isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 2):
         raise ValueError("num_points must be an integer at least two")
@@ -169,7 +169,7 @@ class EnergyGrid:
 
 
 def _uniform(options, mu, temperature):
-    energies = uniform_nodes(options)
+    energies = uniform_nodes(options, dtype=torch.float64)
 
     return (
         energies,

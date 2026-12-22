@@ -197,7 +197,8 @@ class Ozaki(Density):
             # calculating Non-equilibrium density
             xl, xu = min(deviceprop.lead_L.voltage, deviceprop.lead_R.voltage), max(deviceprop.lead_L.voltage, deviceprop.lead_R.voltage)
             xl, xu = xl - 8*kBT, xu + 8*kBT
-            xs, wlg = gauss_xw(xl=torch.scalar_tensor(xl), xu=torch.scalar_tensor(xu), n=self.n_gauss)
+            xs, wlg = gauss_xw(xl=torch.scalar_tensor(xl, dtype=torch.float64),
+                               xu=torch.scalar_tensor(xu, dtype=torch.float64), n=self.n_gauss)
             DM_neq = 0.
             for i, e in enumerate(xs):
                 deviceprop.lead_L.self_energy(
@@ -263,20 +264,18 @@ class Fiori(Density):
 
         if integrate_way == "gauss":
             assert self.n_gauss is not None, "n_gauss must be set in the Fiori class with gauss integration"
-            if self.xs is None:
-                self.xs, self.wlg = gauss_xw(xl=torch.scalar_tensor(e_grid[0]), xu=torch.scalar_tensor(e_grid[-1]), n=self.n_gauss)
-                # self.xs = self.xs.numpy();self.wlg = self.wlg.numpy()
-                self.e_grid_Fiori = e_grid
-            elif self.e_grid_Fiori[0] != e_grid[0] or self.e_grid_Fiori[-1] != e_grid[-1]:
-                self.xs, self.wlg = gauss_xw(xl=torch.scalar_tensor(e_grid[0]), xu=torch.scalar_tensor(e_grid[-1]), n=self.n_gauss)
-                # self.xs = self.xs.numpy();self.wlg = self.wlg.numpy()
-                self.e_grid_Fiori = e_grid
+            self.xs, self.wlg = gauss_xw(
+                xl=torch.scalar_tensor(e_grid[0], dtype=torch.float64),
+                xu=torch.scalar_tensor(e_grid[-1], dtype=torch.float64),
+                n=self.n_gauss,
+            )
+            self.e_grid_Fiori = e_grid
             integrate_range = self.xs
             pre_factor = self.wlg
         elif integrate_way == "direct":
             dE = e_grid[1] - e_grid[0]
             integrate_range = e_grid
-            pre_factor = dE * torch.ones(len(e_grid))
+            pre_factor = dE * torch.ones(len(e_grid), dtype=torch.float64)
         else:
             raise ValueError("integrate_way only supports 'gauss' and 'direct' in this version")
         self.integrate_range = integrate_range

@@ -14,6 +14,7 @@ from dpnegf.utils.constants import valence_electron
 from dpnegf.negf.ozaki_res_cal import ozaki_residues
 from dpnegf.negf.negf_hamiltonian_init import NEGFHamiltonianInit
 from dpnegf.utils.elec_struc_cal import ElecStruCal
+from dpnegf.utils.precision import torch_default_dtype
 from dpnegf.negf.density import Ozaki,Fiori
 from dpnegf.negf.device_property import DeviceProperty
 from dpnegf.negf.rgf_solver import RGFSolver, rgf_solver_options
@@ -333,7 +334,8 @@ class NEGF(object):
         e_fermi = {}; chemiPot = {}
         input_e_fermi = self.e_fermi
         if self.e_fermi is None or self.compute_band_edges:
-            elec_cal = ElecStruCal(model=model,device=self.init_device)
+            with torch_default_dtype(model.dtype):
+                elec_cal = ElecStruCal(model=model, device=self.init_device)
             neutral_nel_atom_lead = self.get_nel_atom_lead(struct_leads)
             nel_atom_lead = self.get_nel_atom_lead(
                                     struct_leads,
@@ -346,14 +348,15 @@ class NEGF(object):
                 self.E_v = {}
             for lead_tag in ["lead_L", "lead_R"]:
                 log.info(msg="-----Calculating electronic structure for {0}-----".format(lead_tag))
-                calculated_e_fermi, e_c, e_v = self._calculate_lead_electronic_structure(
+                with torch_default_dtype(model.dtype):
+                    calculated_e_fermi, e_c, e_v = self._calculate_lead_electronic_structure(
                         elec_cal=elec_cal,
                         lead_tag=lead_tag,
                         structure=struct_leads[lead_tag],
                         nel_atom=nel_atom_lead[lead_tag],
                         neutral_nel_atom=neutral_nel_atom_lead[lead_tag],
                         AtomicData_options=AtomicData_options,
-                )
+                    )
                 if self.compute_band_edges:
                     self.E_c[lead_tag] = e_c
                     self.E_v[lead_tag] = e_v
@@ -608,7 +611,7 @@ class NEGF(object):
             elif self.energy_grid_options.get("method") == "direct":
                 self.uni_grid = torch.from_numpy(direct_nodes(self.energy_grid_options))
             else:
-                self.uni_grid = torch.from_numpy(uniform_nodes(self.energy_grid_options))
+                self.uni_grid = torch.from_numpy(uniform_nodes(self.energy_grid_options, dtype=torch.float64))
             self.energy_grid = self.uni_grid
 
                 
@@ -617,8 +620,8 @@ class NEGF(object):
             self.poles = 1j* self.poles * self.kBT + self.deviceprop.lead_L.chemiPot - self.deviceprop.chemiPot
 
         if cal_int_grid:
-            xl = torch.tensor(min(v_list)-8*self.kBT)
-            xu = torch.tensor(max(v_list)+8*self.kBT)
+            xl = torch.tensor(min(v_list)-8*self.kBT, dtype=torch.float64)
+            xu = torch.tensor(max(v_list)+8*self.kBT, dtype=torch.float64)
             self.int_grid, self.int_weight = gauss_xw(xl=xl, xu=xu, n=int(self.density_options["n_gauss"]))
 
     @torch.no_grad()
@@ -887,7 +890,8 @@ class NEGF(object):
         if scf_require==False:
             self.out["k"] = np.array(self.out["k"])
             if "T_k" in self.out:
-                self.out['T_avg'] = torch.tensor(self.out['wk']) @ torch.stack(list(self.out["T_k"].values())).cpu()
+                self.out['T_avg'] = torch.as_tensor(self.out["wk"], dtype=torch.float64) @ torch.stack(
+                    list(self.out["T_k"].values())).cpu()
             if self.out_conductance:
                 records = integrate_conductance(self.out["T_avg"], self.quadrature_grid, self.spin_degeneracy)
                 for record in records:

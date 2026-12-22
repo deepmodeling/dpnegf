@@ -26,6 +26,7 @@ import numpy as np
 from scipy import sparse
 from scipy.optimize import minimize_scalar
 
+from dpnegf.utils.precision import torch_default_dtype as _torch_default_dtype
 from dpnegf.band.bloch_assembler import BlochMatrixPair
 from dpnegf.band.inertia_backend import InertiaBackendRuntime, resolve_inertia_backend
 from dpnegf.band.solver_utils import build_spectrum_source, choose_hints, normalize_solver_options
@@ -45,24 +46,6 @@ log = logging.getLogger(__name__)
 
 _CACHE_VERSION = 2
 _ALGORITHM_VERSION = "realspace-blocks-v3"
-
-
-@contextlib.contextmanager
-def _torch_default_dtype(dtype):
-    """Temporarily set the torch default dtype, restoring it on exit.
-
-    The process-global default dtype belongs to the caller (or to leaky
-    third-party code); model inference must be insensitive to it, and the
-    caller's value must be restored afterwards.
-    """
-    import torch
-
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(dtype)
-    try:
-        yield
-    finally:
-        torch.set_default_dtype(previous)
 
 
 def _finite_number(value, name, *, positive=False):

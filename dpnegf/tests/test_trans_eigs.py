@@ -540,6 +540,30 @@ def test_cnt_spectrum_only_without_channels(tmp_path):
     np.testing.assert_allclose(row, [.25, .75, .5, 1.25, 1.25], rtol=0, atol=1e-14)
 
 
+def test_cnt_multi_orbital_coefficients(tmp_path, monkeypatch):
+    import numpy as np
+    from ase import Atoms
+    from examples.transmission_eigenchannels import plot_cli
+
+    tube = plot_cli.TubeGeometry(Atoms('C2', positions=[[0, 0, 0], [0, 0, 1.4]]))
+    coefficients = torch.tensor([[2j, 0], [1, 3], [-1, -1j]], dtype=DT)
+    channels = dict(basis_order='original', coefficients=coefficients,
+                    orbital_mapping={'atom_norbs': [2, 1]}, energy=.2, incoming='left',
+                    selected_indices=torch.tensor([0, 1]), tau_selected=torch.tensor([1., .5]))
+    fig = plot_cli._figure((10, 8))
+    monkeypatch.setattr(plot_cli, '_figure', lambda size: fig)
+    plot_cli.plot_coefficients(tmp_path, tube, channels)
+    assert (tmp_path / 'eigenchannels.png').stat().st_size > 0
+    weight, phase, _, phase2 = [
+        ax.images[0].get_array().filled(np.nan) for ax in fig.axes if ax.images
+    ]
+    np.testing.assert_allclose(weight, [[4, 1], [1, np.nan]], atol=1e-14, rtol=0)
+    np.testing.assert_allclose(phase, [[0, np.pi / 2], [-np.pi / 2, np.nan]],
+                               atol=1e-14, rtol=0)
+    assert np.isnan(phase2[0, 0])
+    torch.testing.assert_close(coefficients[0, 0], torch.tensor(2j, dtype=DT), atol=0, rtol=0)
+
+
 def test_cnt_mulliken_plot_and_csv(tmp_path):
     import numpy as np
     from examples.transmission_eigenchannels.plot_cli import TubeGeometry, plot_mulliken

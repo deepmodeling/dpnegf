@@ -419,7 +419,8 @@ class RGFProcessPool:
         prop = runner.deviceprop
         ham = prop.hamiltonian
         spec = _cpu_payload({
-            "default_dtype": torch.get_default_dtype(),
+            # Workers solve transport from complex128 H/S, independently of DeePTB.
+            "default_dtype": torch.float64,
             "options": rgf_solver_options(runner),
             "hamiltonian": {
                 "cache_path": ham.saved_HS_path or ham.results_path,
@@ -484,6 +485,14 @@ class RGFProcessPool:
                         if status.si_code == getattr(os, "CLD_EXITED", 1)
                         else -status.si_status
                     )
+                    break
+                time.sleep(0.05)
+        elif os.name == "posix":
+            # A forked descendant can keep the sentinel pipe open after
+            # the worker exits. Poll the worker's own status instead.
+            while True:
+                exitcode = process.exitcode
+                if exitcode is not None:
                     break
                 time.sleep(0.05)
         else:

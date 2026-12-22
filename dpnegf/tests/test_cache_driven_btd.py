@@ -335,10 +335,14 @@ def test_cache_driven_btd_end_to_end(root_directory, tmp_path):
     # --- run 1: fresh, populate the self-energy cache ---
     in1 = str(tmp_path / "run1.json"); json.dump(base, open(in1, "w"))
     out1 = str(tmp_path / "out1")
+    original_dtype = torch.get_default_dtype()
     run(INPUT=in1, init_model=ckpt, structure=stru, output=out1,
         log_level=20, log_path=os.path.join(out1, "log.txt"))
 
+    assert torch.get_default_dtype() == original_dtype
     res1 = os.path.join(out1, "results")
+    output = torch.load(os.path.join(res1, "negf.out.pth"), weights_only=False)
+    assert output["energy_grid"].dtype == torch.float64
     se_dir = os.path.join(res1, "self_energy")
     assert os.path.isfile(os.path.join(se_dir, "self_energy_leadL.h5"))
     assert os.path.isfile(os.path.join(se_dir, "self_energy_leadR.h5"))

@@ -4,11 +4,10 @@ import json
 import logging
 from pathlib import Path
 
-from dptb.nn.build import build_model
-
 from dpnegf.runner.NEGF import NEGF
 from dpnegf.utils.argcheck import normalize_run
 from dpnegf.utils.loggers import set_log_handles
+from dpnegf.utils.precision import build_negf_model
 
 HERE = Path(__file__).resolve().parent
 
@@ -31,7 +30,7 @@ def run_example(output=None, input_path=HERE / "input.json", model_path=HERE / "
     (output / "run_config.json").write_text(json.dumps(config, indent=4), encoding="utf-8")
 
     common = {key: config[key] for key in ("device", "dtype") if config.get(key)}
-    model = build_model(checkpoint=str(model_path), common_options=common)
+    model = build_negf_model(checkpoint=str(model_path), common_options=common)
     calculator = NEGF(
         model=model,
         structure=str(input_path.parent / config["structure"]),

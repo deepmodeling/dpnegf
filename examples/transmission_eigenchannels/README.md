@@ -32,10 +32,18 @@ python run_cnt55.py
 ```
 
 [run_cnt55.py](run_cnt55.py) reads the JSON, validates it with
-`normalize_run`, builds the DeePTB model with `build_model` and calls
+`normalize_run`, builds the DeePTB model with `build_negf_model` and calls
 `NEGF.compute()`. The default input and model are next to the script.
 Use `--input` and `-i` to supply other files. The script resolves relative
 structure paths against the input JSON directory.
+
+The top-level `dtype` sets the precision of DeePTB inference and Hamiltonian
+assembly. This example requests `float64`. For a trained `float32` model,
+use `float32` or omit `dtype` to follow the checkpoint. Both paths use
+`float64` transport energies and `complex128` Green's functions and channel
+coefficients. Double precision in the solver cannot recover precision lost
+during inference. Regenerate H/S and self-energy caches after changing
+precision, especially for legacy grids built with `espacing`.
 
 To call the same example from a Python session in this directory, use
 
@@ -82,10 +90,13 @@ python plot_cli.py --plots coefficients mulliken --energy 0.2
 - `spectrum` writes `transmission_eigenvalues.png` and
   `transmission_spectrum.csv` over the full grid. It reads only
   `trans_eigvals` and ignores `--energy`.
-- `coefficients` writes `eigenchannels.png`. Marker area is proportional to
+- `coefficients` writes `eigenchannels.png` and requires `return_format`
+  set to `original`. For one orbital per atom, marker area is proportional to
   $|C_{\mu n}|^2$ and color shows phase relative to the largest coefficient
-  in each channel. It requires one orbital per atom and `return_format`
-  set to `original`.
+  in each channel. For multiple orbitals, separate heatmaps show
+  $|C_{\mu n}|^2$ and the same relative phase. Columns follow the original
+  device atom order and rows give the zero-based orbital index within
+  each atom. Missing orbitals and undefined phases are blank.
 - `mulliken` writes `mulliken_weights.png` and
   `mulliken_weights.csv`. Each CSV row gives the zero-based device atom
   index, coordinates in Å, the two signed weights and their sum.
