@@ -3977,7 +3977,7 @@
 <div class="line">type: <code class="docutils literal notranslate"><span class="pre">NoneType</span></code> | <code class="docutils literal notranslate"><span class="pre">str</span></code>, optional, default: <code class="docutils literal notranslate"><span class="pre">None</span></code></div>
 <div class="line">argument path: <code class="docutils literal notranslate"><span class="pre">run_op/dtype</span></code></div>
 </div>
-<p>Floating precision used at build time. ‘float32’ or ‘float64’. Default: None (use the dtype stored in the model ckpt).</p>
+<p>DeePTB model precision (‘float32’ or ‘float64’). If omitted, the checkpoint determines the precision. NEGF uses float64 energies and complex128 Green’s functions for either model precision. cal_bandgap requires float32.</p>
 </dd>
 </dl>
 <dl id="run-op-atomicdata-options">
