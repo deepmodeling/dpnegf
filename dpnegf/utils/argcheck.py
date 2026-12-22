@@ -672,8 +672,9 @@ def run_options():
                   "lead electronic structure. Choose 'cpu' or 'cuda[:int]'. "
                   "Default: None (use the device stored in the model ckpt). "
                   "RGF uses rgf_options.device or rgf_options.devices.")
-    doc_dtype = ("Floating precision used at build time. 'float32' or 'float64'. "
-                  "Default: None (use the dtype stored in the model ckpt).")
+    doc_dtype = ("DeePTB model precision ('float32' or 'float64'). If omitted, the checkpoint "
+                 "determines the precision. NEGF uses float64 energies and complex128 "
+                 "Green's functions for either model precision. cal_bandgap requires float32.")
     doc_pbc = ("Overall periodic boundary condition of the input structure. "
                  "Bool applies to all three axes; a list of three bools sets x/y/z individually. "
                  "Default: None (inferred from the structure file).")

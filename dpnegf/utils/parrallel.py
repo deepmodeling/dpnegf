@@ -419,7 +419,8 @@ class RGFProcessPool:
         prop = runner.deviceprop
         ham = prop.hamiltonian
         spec = _cpu_payload({
-            "default_dtype": torch.get_default_dtype(),
+            # Workers solve transport from complex128 H/S, independently of DeePTB.
+            "default_dtype": torch.float64,
             "options": rgf_solver_options(runner),
             "hamiltonian": {
                 "cache_path": ham.saved_HS_path or ham.results_path,
